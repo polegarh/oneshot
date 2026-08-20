@@ -1,0 +1,121 @@
+# One Shot At A Time
+
+Post **one photo a day** to an Instagram account, chosen for quality — not clicks —
+and published automatically, so you never open the app. An AI (Claude Code, running
+on your own laptop) ranks each batch of photos against **your** taste, you approve
+the good ones once, and a nightly job drips them out one at a time.
+
+**No Anthropic API key, no cloud.** The judgment lives in [`RUBRIC.md`](RUBRIC.md) —
+your taste and caption voice, which you tune over time. This repo is the
+deterministic plumbing around it: thumbnails, ranking scaffold, a white-matte /
+quality image pipeline, the queue, and the scheduler.
+
+> Getting started on **your own** account takes ~10 minutes. Everything account-
+> specific (photos folder, rubric, Instagram creds, schedule) is configurable.
+
+---
+
+## 1. Install (once)
+
+Needs [`uv`](https://docs.astral.sh/uv/) and Python 3.12.
+
+```bash
+git clone <this-repo> oneshot && cd oneshot
+uv venv --python 3.12
+uv pip install -e ".[dev]"
+uv run pytest -q          # sanity check — all green, no network or creds needed
+```
+
+Every command below runs with `uv run …`.
+
+## 2. Start your account
+
+```bash
+uv run oneshot init
+```
+
+This creates your inbox folder (`~/oneshot-photos` by default) and seeds two files
+you make your own:
+
+- **`.env`** — your Instagram credentials (see §5).
+- **`RUBRIC.md`** — **your taste and caption voice.** This is the actual product.
+  Rewrite the axes and caption examples to match how *you* see. Iterate on it
+  forever; it's what makes the account yours.
+
+> Put the inbox folder **outside** Desktop/Documents/Downloads — macOS blocks
+> background/scheduled access to those. Change it any time with `ONESHOT_PHOTOS_DIR`
+> in `.env` (or the environment).
+
+## 3. The daily flow
+
+```bash
+# 1. drop a day's photos into your inbox folder, then make thumbnails for that day:
+uv run oneshot prep --day latest
+
+# 2. ask Claude Code (right here in the terminal) to rank them:
+#    "Follow RUBRIC.md and rank the thumbnails in <inbox>/.thumbs,
+#     then write the verdict to <inbox>/verdict.json"
+#    (Claude views every frame, applies your rubric, writes the winner + captions.)
+
+# 3. queue everything that cleared your bar (score >= 8), each with its caption:
+uv run oneshot enqueue
+```
+
+`prep --day latest` scopes to just the most recent capture day, so your inbox can
+hold many days at once. Ranking uses cheap thumbnails; the two-stage rubric checks
+native-resolution crops of the finalists (`oneshot detail …`) before crowning a
+winner.
+
+> **Dry-run it for a week first.** Rank, read every verdict, and tune `RUBRIC.md`
+> when it picks a frame you wouldn't. That week is the whole point.
+
+## 4. Automate the posting
+
+```bash
+uv run oneshot setup-scheduler --hour 21    # macOS launchd; posts daily at 9pm
+```
+
+Every day the scheduler posts the **oldest un-posted** photo from your queue (one
+per day, no doubles, skips when the queue is empty). Posted photos move to a
+`posted/` folder so nothing is ever posted twice — even if state is lost. On a
+laptop that's asleep at the scheduled hour, it posts on the next wake.
+
+Manual controls if you'd rather not automate: `oneshot post-next` (post one now),
+`oneshot post` (pick + confirm a single folder).
+
+## 5. Instagram auth (one time)
+
+The trick that saves weeks of App Review: **leave your Meta app in Development mode
+forever** — you own the account and app, so review never applies.
+
+1. Your IG account → **Creator** (Creator on Instagram Login needs no Facebook Page).
+2. Meta developer app → **Instagram** use case, left in **Development**.
+3. Add your account under **Instagram Tester**; accept from IG settings.
+4. Use **Instagram API with Instagram Login** (`graph.instagram.com`).
+5. Scopes: `instagram_business_basic`, `instagram_business_content_publish`.
+6. Get a long-lived token + your IG user id, then put them in `.env` (plus a free
+   [imgbb](https://api.imgbb.com) key so Meta can fetch the image by URL).
+
+The token auto-refreshes past 30 days and caches in `~/.oneshot/ig_token.json`.
+
+## How it works
+
+- **Two image paths.** Ranking looks at small `.thumbs/`; publishing ignores those
+  and re-processes the **original** at full quality. The verdict stores a
+  *filename*, not pixels.
+- **Quality pipeline** (`images.ig_resize`, applied at post time): full frame on a
+  clean **white matte** (no crop), **1080px** wide, sRGB, gentle output sharpening,
+  q90 — the settings that survive Instagram's recompression best.
+- **The queue is originals.** Enqueue copies untouched originals + captions into
+  `queue/`; the matte/quality transform happens at upload, so tweaking the look
+  applies to everything automatically.
+
+## Configuration
+
+| Setting | How | Default |
+|---|---|---|
+| Inbox folder | `ONESHOT_PHOTOS_DIR` env / `.env` | `~/oneshot-photos` |
+| Post hour | `oneshot setup-scheduler --hour N` | 21 |
+| Queue bar | `QUEUE_SCORE_MIN` in `oneshot/cli.py` | 8.0 |
+| Your taste + captions | `RUBRIC.md` | (from template) |
+| IG creds | `.env` | — |

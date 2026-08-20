@@ -1,0 +1,13 @@
+.env
+# Personal taste + captions — each account keeps its own; RUBRIC.template.md ships.
+RUBRIC.md
+# Personal writing, not project docs.
+docs/substack-launch.md
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.thumbs/
+verdict.json
+.posted.json
+*.egg-info/

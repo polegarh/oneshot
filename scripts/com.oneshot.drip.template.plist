@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template. Do not install this file directly — run `oneshot setup-scheduler`,
+  which fills in the placeholders with this machine's paths and installs it.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.oneshot.drip</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON__</string>
+        <string>-m</string>
+        <string>oneshot.cli</string>
+        <string>post-next</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__REPO__</string>
+
+    <!-- So the drip reads the right inbox regardless of shell env. -->
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>ONESHOT_PHOTOS_DIR</key>
+        <string>__PHOTOS_DIR__</string>
+    </dict>
+
+    <!-- Scheduled daily at __HOUR__:00. A sleeping Mac runs it on the next wake. -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>__HOUR__</integer>
+        <key>Minute</key>
+        <integer>0</integer>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>__PHOTOS_DIR__/.drip.log</string>
+    <key>StandardErrorPath</key>
+    <string>__PHOTOS_DIR__/.drip.log</string>
+</dict>
+</plist>

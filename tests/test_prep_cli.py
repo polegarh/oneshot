@@ -4,7 +4,8 @@ from datetime import datetime
 import pytest
 
 from oneshot import cli
-from oneshot.prep import frames_for_day, prep
+from oneshot.services import PostedLog
+from oneshot.services.prep import frames_for_day, prep
 from tests.conftest import make_jpeg
 
 
@@ -56,27 +57,24 @@ def test_frames_for_day_none_keeps_all(tmp_path):
 
 
 def test_posted_log_is_append_only_and_day_keyed(tmp_path):
-    assert cli.load_posted(tmp_path) == []
-    assert cli.posted_for_day(tmp_path, "2026-07-12") is None
+    log = PostedLog(tmp_path)
+    assert log.load() == []
+    assert log.posted_for_day("2026-07-12") is None
 
-    cli.append_posted(tmp_path, {"day": "2026-07-12", "media_id": "M1"})
-    cli.append_posted(tmp_path, {"day": "2026-07-25", "media_id": "M2"})
+    log.append({"day": "2026-07-12", "media_id": "M1"})
+    log.append({"day": "2026-07-25", "media_id": "M2"})
 
-    log = cli.load_posted(tmp_path)
-    assert [r["media_id"] for r in log] == ["M1", "M2"]
-    assert cli.posted_for_day(tmp_path, "2026-07-12")["media_id"] == "M1"
-    assert cli.posted_for_day(tmp_path, "2026-07-25")["media_id"] == "M2"
+    assert [r["media_id"] for r in log.load()] == ["M1", "M2"]
+    assert log.posted_for_day("2026-07-12")["media_id"] == "M1"
+    assert log.posted_for_day("2026-07-25")["media_id"] == "M2"
 
 
 def test_load_posted_tolerates_legacy_single_dict(tmp_path):
-    # old format was a single record, not a list
-    cli._posted_path(tmp_path).write_text(json.dumps({"day": "2026-07-12", "media_id": "M1"}))
-    log = cli.load_posted(tmp_path)
-    assert log == [{"day": "2026-07-12", "media_id": "M1"}]
+    PostedLog(tmp_path).path.write_text(json.dumps({"day": "2026-07-12", "media_id": "M1"}))
+    assert PostedLog(tmp_path).load() == [{"day": "2026-07-12", "media_id": "M1"}]
 
 
 def test_folder_defaults_to_oneshot_photos():
-    # lives outside the TCC-protected Desktop so sandboxed/scheduled runs can read it
     parser = cli.build_parser()
     assert cli.DEFAULT_FOLDER == "~/oneshot-photos"
     for sub in ("prep", "post"):
@@ -111,26 +109,17 @@ def test_post_refuses_without_verdict(tmp_path):
 
 def test_post_blocks_when_same_day_already_posted(tmp_path):
     make_jpeg(tmp_path / "DSCF01.JPG", capture=datetime(2026, 7, 25, 10, 0))
-    (tmp_path / "verdict.json").write_text(
-        json.dumps({"winner": "DSCF01.JPG", "caption": "x"})
-    )
-    cli.append_posted(tmp_path, {"day": "2026-07-25", "winner": "DSCF01.JPG", "media_id": "M1"})
+    (tmp_path / "verdict.json").write_text(json.dumps({"winner": "DSCF01.JPG", "caption": "x"}))
+    PostedLog(tmp_path).append({"day": "2026-07-25", "winner": "DSCF01.JPG", "media_id": "M1"})
     with pytest.raises(SystemExit, match="already posted the 2026-07-25"):
         cli.main(["post", str(tmp_path)])
 
 
 def test_post_not_blocked_by_a_different_days_post(tmp_path):
-    # the whole point of the day-keyed log: yesterday's post must not block today.
-    # A prior 2026-07-12 post in the same rolling-inbox folder should NOT stop a
-    # 2026-07-25 winner. We assert it gets PAST the guard (failing later, at the
-    # network step, since there are no real IG creds here).
     make_jpeg(tmp_path / "NEW.JPG", capture=datetime(2026, 7, 25, 10, 0))
-    (tmp_path / "verdict.json").write_text(
-        json.dumps({"winner": "NEW.JPG", "caption": "x"})
-    )
-    cli.append_posted(tmp_path, {"day": "2026-07-12", "winner": "OLD.JPG", "media_id": "M1"})
+    (tmp_path / "verdict.json").write_text(json.dumps({"winner": "NEW.JPG", "caption": "x"}))
+    PostedLog(tmp_path).append({"day": "2026-07-12", "winner": "OLD.JPG", "media_id": "M1"})
     with pytest.raises(SystemExit) as exc:
         cli.main(["post", str(tmp_path), "--yes", "--env", "/nonexistent.env"])
-    # got past the day guard: the error is the missing IG config, not "already posted"
     assert "already posted" not in str(exc.value)
     assert "Instagram config" in str(exc.value)

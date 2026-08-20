@@ -3,132 +3,119 @@ from datetime import datetime
 
 import pytest
 
-from oneshot import cli, postqueue
+from oneshot import cli
+from oneshot.services import PostedLog, Queue
 from tests.conftest import make_jpeg
 
 
-# --------------------------------------------------------------------- enqueue
-
 def test_enqueue_copies_files_and_records_manifest(tmp_path):
     make_jpeg(tmp_path / "A.JPG", capture=datetime(2026, 8, 2, 9, 0))
-    added = postqueue.enqueue(tmp_path, [{"file": "A.JPG", "score": 8.5, "caption": "cap A"}])
+    added = Queue(tmp_path).enqueue([{"file": "A.JPG", "score": 8.5, "caption": "cap A"}])
 
     assert len(added) == 1
-    assert (tmp_path / "queue" / "A.JPG").exists()          # full-res copied in
-    rec = postqueue.load_queue(tmp_path)[0]
-    assert rec["file"] == "A.JPG"
-    assert rec["caption"] == "cap A"
-    assert rec["capture_date"] == "2026-08-02"
+    assert (tmp_path / "queue" / "A.JPG").exists()
+    e = Queue(tmp_path).load()[0]
+    assert e.file == "A.JPG"
+    assert e.caption == "cap A"
+    assert e.capture_date == "2026-08-02"
 
 
 def test_enqueue_is_idempotent_on_duplicates(tmp_path):
     make_jpeg(tmp_path / "A.JPG", capture=datetime(2026, 8, 2))
-    postqueue.enqueue(tmp_path, [{"file": "A.JPG", "score": 9, "caption": "cap"}])
-    again = postqueue.enqueue(tmp_path, [{"file": "A.JPG", "score": 9, "caption": "cap"}])
-    assert again == []                                       # nothing added second time
-    assert len(postqueue.load_queue(tmp_path)) == 1
+    Queue(tmp_path).enqueue([{"file": "A.JPG", "score": 9, "caption": "cap"}])
+    again = Queue(tmp_path).enqueue([{"file": "A.JPG", "score": 9, "caption": "cap"}])
+    assert again == []
+    assert len(Queue(tmp_path).load()) == 1
 
 
 def test_enqueue_missing_file_errors(tmp_path):
     with pytest.raises(SystemExit, match="cannot queue missing file"):
-        postqueue.enqueue(tmp_path, [{"file": "GHOST.JPG", "caption": "x"}])
+        Queue(tmp_path).enqueue([{"file": "GHOST.JPG", "caption": "x"}])
 
 
 def test_enqueue_suppresses_near_dupes_keeping_the_best(tmp_path):
-    # the real July-25 shape: two moments, each with a near-dupe burstmate
     for name in ("KING.JPG", "KING2.JPG", "GROUP.JPG", "GROUP2.JPG"):
         make_jpeg(tmp_path / name, capture=datetime(2026, 7, 25))
-    added = postqueue.enqueue(tmp_path, [
+    added = Queue(tmp_path).enqueue([
         {"file": "KING.JPG", "score": 9.0, "caption": "king"},
         {"file": "GROUP.JPG", "score": 8.7, "caption": "group"},
         {"file": "GROUP2.JPG", "score": 8.2, "caption": "group looser", "near_dupe_of": "GROUP.JPG"},
         {"file": "KING2.JPG", "score": 8.1, "caption": "king action",
-         "flags": ["near_dupe_of:KING.JPG"]},            # flags form also honored
+         "flags": ["near_dupe_of:KING.JPG"]},
     ])
-    queued = {r["file"] for r in added}
-    assert queued == {"KING.JPG", "GROUP.JPG"}            # both dupes suppressed
+    assert {e.file for e in added} == {"KING.JPG", "GROUP.JPG"}
 
 
 def test_enqueue_suppresses_dupe_of_already_posted_frame(tmp_path):
     make_jpeg(tmp_path / "KING2.JPG", capture=datetime(2026, 7, 25))
-    added = postqueue.enqueue(
-        tmp_path,
+    added = Queue(tmp_path).enqueue(
         [{"file": "KING2.JPG", "score": 8.1, "caption": "dupe", "near_dupe_of": "KING.JPG"}],
-        already_posted={"KING.JPG"},                     # keeper already went out
+        already_posted={"KING.JPG"},
     )
     assert added == []
 
 
 def test_enqueue_keeps_dupe_when_its_keeper_is_absent(tmp_path):
-    # near_dupe_of points at a frame that never made the queue -> the dupe stands
     make_jpeg(tmp_path / "ONLY.JPG", capture=datetime(2026, 7, 25))
-    added = postqueue.enqueue(
-        tmp_path,
+    added = Queue(tmp_path).enqueue(
         [{"file": "ONLY.JPG", "score": 8.3, "caption": "solo", "near_dupe_of": "GONE.JPG"}],
     )
-    assert {r["file"] for r in added} == {"ONLY.JPG"}
+    assert {e.file for e in added} == {"ONLY.JPG"}
 
-
-# ----------------------------------------------------------------- next_unposted
 
 def test_next_unposted_is_oldest_by_capture_date(tmp_path):
     make_jpeg(tmp_path / "NEW.JPG", capture=datetime(2026, 8, 2))
     make_jpeg(tmp_path / "OLD.JPG", capture=datetime(2026, 7, 25))
-    postqueue.enqueue(tmp_path, [
+    Queue(tmp_path).enqueue([
         {"file": "NEW.JPG", "score": 9, "caption": "new"},
         {"file": "OLD.JPG", "score": 9, "caption": "old"},
     ])
-    assert postqueue.next_unposted(tmp_path, set())["file"] == "OLD.JPG"
+    assert Queue(tmp_path).next_unposted(set()).file == "OLD.JPG"
 
 
 def test_next_unposted_skips_already_posted(tmp_path):
     make_jpeg(tmp_path / "OLD.JPG", capture=datetime(2026, 7, 25))
     make_jpeg(tmp_path / "NEW.JPG", capture=datetime(2026, 8, 2))
-    postqueue.enqueue(tmp_path, [
+    Queue(tmp_path).enqueue([
         {"file": "OLD.JPG", "score": 9, "caption": "old"},
         {"file": "NEW.JPG", "score": 9, "caption": "new"},
     ])
-    # OLD already posted -> next should be NEW
-    assert postqueue.next_unposted(tmp_path, {"OLD.JPG"})["file"] == "NEW.JPG"
+    assert Queue(tmp_path).next_unposted({"OLD.JPG"}).file == "NEW.JPG"
 
 
 def test_next_unposted_empty_returns_none(tmp_path):
-    assert postqueue.next_unposted(tmp_path, set()) is None
+    assert Queue(tmp_path).next_unposted(set()) is None
 
 
 def test_mark_posted_moves_file_and_drops_from_manifest(tmp_path):
     make_jpeg(tmp_path / "A.JPG", capture=datetime(2026, 8, 9))
     make_jpeg(tmp_path / "B.JPG", capture=datetime(2026, 8, 9))
-    postqueue.enqueue(tmp_path, [
-        {"file": "A.JPG", "score": 9, "caption": "a"},
-        {"file": "B.JPG", "score": 9, "caption": "b"},
-    ])
-    postqueue.mark_posted(tmp_path, "A.JPG")
+    q = Queue(tmp_path)
+    q.enqueue([{"file": "A.JPG", "score": 9, "caption": "a"},
+               {"file": "B.JPG", "score": 9, "caption": "b"}])
+    q.mark_posted("A.JPG")
 
-    assert [e["file"] for e in postqueue.load_queue(tmp_path)] == ["B.JPG"]   # dropped
-    assert not (tmp_path / "queue" / "A.JPG").exists()                        # left queue/
-    assert (tmp_path / "posted" / "A.JPG").exists()                          # landed in posted/
+    assert [e.file for e in q.load()] == ["B.JPG"]
+    assert not (tmp_path / "queue" / "A.JPG").exists()
+    assert (tmp_path / "posted" / "A.JPG").exists()
 
 
 def test_mark_posted_survives_missing_file(tmp_path):
-    # defensive: dropping from the manifest still works even if the file is gone
     make_jpeg(tmp_path / "A.JPG", capture=datetime(2026, 8, 9))
-    postqueue.enqueue(tmp_path, [{"file": "A.JPG", "score": 9, "caption": "a"}])
+    q = Queue(tmp_path)
+    q.enqueue([{"file": "A.JPG", "score": 9, "caption": "a"}])
     (tmp_path / "queue" / "A.JPG").unlink()
-    postqueue.mark_posted(tmp_path, "A.JPG")
-    assert postqueue.load_queue(tmp_path) == []
+    q.mark_posted("A.JPG")
+    assert q.load() == []
 
 
 def test_queue_cannot_repost_after_mark_posted_even_without_log(tmp_path):
-    # the whole point: a lost posted-log can't cause a re-post, because the
-    # posted frame is no longer in the queue at all
     make_jpeg(tmp_path / "A.JPG", capture=datetime(2026, 8, 9))
-    postqueue.enqueue(tmp_path, [{"file": "A.JPG", "score": 9, "caption": "a"}])
-    postqueue.mark_posted(tmp_path, "A.JPG")
-    assert postqueue.next_unposted(tmp_path, set()) is None   # empty log, still nothing to post
+    q = Queue(tmp_path)
+    q.enqueue([{"file": "A.JPG", "score": 9, "caption": "a"}])
+    q.mark_posted("A.JPG")
+    assert q.next_unposted(set()) is None
 
-
-# --------------------------------------------------------------------- cli glue
 
 def _write_verdict(folder, queue):
     (folder / "verdict.json").write_text(json.dumps({
@@ -144,67 +131,50 @@ def test_cmd_enqueue_only_takes_8_plus_with_captions(tmp_path):
         {"file": "MEH.JPG", "score": 6.9, "caption": "not good enough"},
     ])
     assert cli.main(["enqueue", str(tmp_path)]) == 0
-    queued = {e["file"] for e in postqueue.load_queue(tmp_path)}
-    assert queued == {"GOOD.JPG"}                            # MEH filtered out
+    assert {e.file for e in Queue(tmp_path).load()} == {"GOOD.JPG"}
 
 
 def _at(y, mo, d, h, mi=0):
-    """A tz-aware local datetime, however the test machine is configured."""
     return datetime(y, mo, d, h, mi).astimezone()
 
 
 def test_drip_gate_allows_evening_post(tmp_path):
-    ok, _ = cli.drip_gate(tmp_path, _at(2026, 8, 6, 21, 0))
-    assert ok is True
+    assert cli.drip_gate(tmp_path, _at(2026, 8, 6, 21, 0))[0] is True
 
 
 def test_drip_gate_allows_morning_catchup(tmp_path):
-    # a MacBook asleep at 21:00 fires the missed job on the morning wake — it must
-    # POST, not skip (the old evening-only gate caused missed days)
-    ok, _ = cli.drip_gate(tmp_path, _at(2026, 8, 6, 10, 0))
-    assert ok is True
+    assert cli.drip_gate(tmp_path, _at(2026, 8, 6, 10, 0))[0] is True
 
 
 def test_drip_gate_blocks_second_post_same_day(tmp_path):
-    cli.append_posted(tmp_path, {"winner": "A.JPG",
-                                 "posted_at": _at(2026, 8, 6, 10, 0).isoformat()})
-    # the morning catch-up already posted today, so the 21:00 scheduled run holds
+    PostedLog(tmp_path).append({"winner": "A.JPG", "posted_at": _at(2026, 8, 6, 10, 0).isoformat()})
     ok, reason = cli.drip_gate(tmp_path, _at(2026, 8, 6, 21, 0))
     assert ok is False and "already posted today" in reason
 
 
 def test_drip_gate_allows_next_day_after_a_post(tmp_path):
-    cli.append_posted(tmp_path, {"winner": "A.JPG",
-                                 "posted_at": _at(2026, 8, 6, 21, 0).isoformat()})
-    ok, _ = cli.drip_gate(tmp_path, _at(2026, 8, 7, 21, 0))     # next evening
-    assert ok is True
+    PostedLog(tmp_path).append({"winner": "A.JPG", "posted_at": _at(2026, 8, 6, 21, 0).isoformat()})
+    assert cli.drip_gate(tmp_path, _at(2026, 8, 7, 21, 0))[0] is True
 
 
-def test_drip_gate_force_bypasses_both_guards(tmp_path):
-    cli.append_posted(tmp_path, {"winner": "A.JPG",
-                                 "posted_at": _at(2026, 8, 6, 21, 0).isoformat()})
-    ok, _ = cli.drip_gate(tmp_path, _at(2026, 8, 6, 10, 0), force=True)  # morning + already posted
-    assert ok is True
+def test_drip_gate_force_bypasses_the_guard(tmp_path):
+    PostedLog(tmp_path).append({"winner": "A.JPG", "posted_at": _at(2026, 8, 6, 21, 0).isoformat()})
+    assert cli.drip_gate(tmp_path, _at(2026, 8, 6, 10, 0), force=True)[0] is True
 
 
 def test_cmd_post_next_skips_when_queue_empty(tmp_path, capsys):
-    # empty queue must return cleanly WITHOUT touching the network / creds.
-    # --force bypasses the time-of-day gate so the test doesn't depend on the clock.
     assert cli.main(["post-next", str(tmp_path), "--force"]) == 0
     assert "nothing to post" in capsys.readouterr().out.lower()
 
 
 def test_cmd_post_next_selects_next_unposted_across_days(tmp_path):
-    # a prior drip post must not block the next queued photo
     make_jpeg(tmp_path / "OLD.JPG", capture=datetime(2026, 7, 25))
-    postqueue.enqueue(tmp_path, [{"file": "OLD.JPG", "score": 9, "caption": "old"}])
-    cli.append_posted(tmp_path, {"day": "2026-07-25", "winner": "OLD.JPG", "media_id": "M1"})
+    Queue(tmp_path).enqueue([{"file": "OLD.JPG", "score": 9, "caption": "old"}])
+    PostedLog(tmp_path).append({"day": "2026-07-25", "winner": "OLD.JPG", "media_id": "M1"})
 
     make_jpeg(tmp_path / "NEW.JPG", capture=datetime(2026, 8, 2))
-    postqueue.enqueue(tmp_path, [{"file": "NEW.JPG", "score": 9, "caption": "new"}])
+    Queue(tmp_path).enqueue([{"file": "NEW.JPG", "score": 9, "caption": "new"}])
 
-    # OLD is posted; the next drip should select NEW and get PAST the guards
-    # (--force skips the clock gate), failing only at the network step (no creds).
     with pytest.raises(SystemExit) as exc:
         cli.main(["post-next", str(tmp_path), "--force", "--env", "/nonexistent.env"])
-    assert "Instagram config" in str(exc.value)             # reached publish, not blocked
+    assert "Instagram config" in str(exc.value)

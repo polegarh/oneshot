@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
 from pathlib import Path
 
 STATE_DIR = Path.home() / ".oneshot"
@@ -27,19 +26,3 @@ def load_env(path: Path | str = ".env") -> dict[str, str]:
         if os.environ.get(key):                      # a real env var overrides the file
             values[key] = os.environ[key]
     return values
-
-
-@dataclass
-class IGConfig:
-    user_id: str
-    access_token: str
-
-    @classmethod
-    def from_env(cls, env: dict[str, str]) -> "IGConfig":
-        missing = [k for k in ("IG_USER_ID", "IG_ACCESS_TOKEN") if not env.get(k)]
-        if missing:
-            raise SystemExit(
-                "Missing Instagram config in .env: " + ", ".join(missing) +
-                "\nSee .env.example and README (Instagram auth, one time)."
-            )
-        return cls(user_id=env["IG_USER_ID"], access_token=env["IG_ACCESS_TOKEN"])

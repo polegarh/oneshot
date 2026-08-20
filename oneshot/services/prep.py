@@ -3,11 +3,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from . import images
+from .images import ImageService, capture_time, list_jpegs
 
 
 def _day_of(src: Path) -> str | None:
-    ct = images.capture_time(src)
+    ct = capture_time(src)
     return ct.date().isoformat() if ct else None
 
 
@@ -23,13 +23,14 @@ def frames_for_day(jpegs: list[Path], day: str | None) -> list[Path]:
     return [p for p in jpegs if _day_of(p) == day]
 
 
-def prep(folder: Path, day: str | None = None) -> dict:
+def prep(folder: Path, images: ImageService | None = None, day: str | None = None) -> dict:
     """Downscale a day's JPEGs into <folder>/.thumbs/ for stage-1 ranking."""
     folder = Path(folder)
     if not folder.is_dir():
         raise SystemExit(f"not a folder: {folder}")
+    images = images or ImageService()
 
-    jpegs = images.list_jpegs(folder)
+    jpegs = list_jpegs(folder)
     if not jpegs:
         raise SystemExit(f"no JPEGs in {folder}")
 
@@ -42,8 +43,8 @@ def prep(folder: Path, day: str | None = None) -> dict:
 
     entries = []
     for src in scoped:
-        (thumbs_dir / src.name).write_bytes(images.downscale(src))
-        ct = images.capture_time(src)
+        (thumbs_dir / src.name).write_bytes(images.thumbnail(src))
+        ct = capture_time(src)
         entries.append({
             "file": src.name,
             "thumb": str(thumbs_dir / src.name),

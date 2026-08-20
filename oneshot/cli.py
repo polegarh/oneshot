@@ -1,57 +1,24 @@
 from __future__ import annotations
 
 import argparse
-import json
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import images, publish
-from .config import IGConfig, load_env, photos_dir
-from .verdict import load_verdict
+from .config import load_env, photos_dir
+from .models import IGConfig, Verdict
+from .services import (
+    ImageService, InstagramPublisher, PostedLog, Queue, TokenStore, capture_time, prep,
+)
 
-POSTED_LOG = ".posted.json"
 DEFAULT_FOLDER = photos_dir()
 QUEUE_SCORE_MIN = 8.0
 
 
-def _posted_path(folder: Path) -> Path:
-    return folder / POSTED_LOG
-
-
-def load_posted(folder: Path) -> list[dict]:
-    """Append-only post log. Tolerates the legacy single-dict format by wrapping it."""
-    p = _posted_path(folder)
-    if not p.exists():
-        return []
-    data = json.loads(p.read_text())
-    return data if isinstance(data, list) else [data]
-
-
-def posted_for_day(folder: Path, day: str) -> dict | None:
-    return next((r for r in load_posted(folder) if r.get("day") == day), None)
-
-
-def append_posted(folder: Path, record: dict) -> None:
-    log = load_posted(folder)
-    log.append(record)
-    _posted_path(folder).write_text(json.dumps(log, indent=2))
-
-
 def winner_day(folder: Path, winner: str) -> str:
-    ct = images.capture_time(folder / winner)
+    ct = capture_time(Path(folder) / winner)
     return (ct.date() if ct else datetime.now().date()).isoformat()
-
-
-def _posted_on(record: dict, day) -> bool:
-    ts = record.get("posted_at")
-    if not ts:
-        return False
-    try:
-        return datetime.fromisoformat(ts).astimezone().date() == day
-    except ValueError:
-        return False
 
 
 def drip_gate(folder: Path, now: datetime, force: bool = False) -> tuple[bool, str]:
@@ -61,29 +28,29 @@ def drip_gate(folder: Path, now: datetime, force: bool = False) -> tuple[bool, s
     doubling up."""
     if force:
         return True, ""
-    for r in load_posted(folder):
-        if _posted_on(r, now.date()):
-            return False, f"already posted today ({r.get('winner')})"
+    rec = PostedLog(folder).posted_on(now.date())
+    if rec:
+        return False, f"already posted today ({rec.get('winner')})"
     return True, ""
 
 
-def _publish(winner_path: Path, caption: str, env_path: str) -> dict:
+def _publish(images: ImageService, winner_path: Path, caption: str, env_path: str) -> dict:
     import requests
     http = requests.Session()
     env = load_env(env_path)
     cfg = IGConfig.from_env(env)
-    tok = publish.refresh_if_stale(publish.load_token(cfg.access_token), http)
-    cfg = IGConfig(user_id=cfg.user_id, access_token=tok.access_token)
+    store = TokenStore()
+    tok = store.refresh_if_stale(store.load(cfg.access_token), http)
+    cfg = IGConfig(cfg.user_id, tok.access_token)
 
-    image = images.ig_resize(winner_path)
+    image = images.for_instagram(winner_path)
     print(f"Staged {winner_path.name} ({len(image) // 1024} KB). Publishing…")
-    return publish.publish_image(cfg, image, caption, http, imgbb_key=env.get("IMGBB_API_KEY"))
+    return InstagramPublisher(cfg, http, imgbb_key=env.get("IMGBB_API_KEY")).publish(image, caption)
 
 
 def cmd_prep(args) -> int:
-    from .prep import prep
     folder = Path(args.folder).expanduser()
-    manifest = prep(folder, day=args.day)
+    manifest = prep(folder, ImageService(), day=args.day)
     thumbs = folder / ".thumbs"
     scope = f" from {args.day}" if args.day else ""
     print(f"Prepped {manifest['count']} frame(s){scope} -> {thumbs}")
@@ -95,6 +62,7 @@ def cmd_prep(args) -> int:
 
 def cmd_detail(args) -> int:
     folder = Path(args.folder).expanduser()
+    images = ImageService()
     out = folder / ".detail"
     out.mkdir(exist_ok=True)
     for name in args.files:
@@ -110,7 +78,7 @@ def cmd_detail(args) -> int:
     return 0
 
 
-def _confirm(v, winner_path: Path) -> bool:
+def _confirm(v: Verdict, winner_path: Path) -> bool:
     print("\n" + "=" * 60)
     print(f"WINNER:   {winner_path.name}")
     print(f"CAPTION:  {v.caption}")
@@ -128,13 +96,14 @@ def cmd_post(args) -> int:
     if not verdict_path.exists():
         raise SystemExit(f"no verdict at {verdict_path} — run prep + have Claude Code rank first")
 
-    v = load_verdict(verdict_path)
+    v = Verdict.load(verdict_path)
     winner_path = folder / v.winner
     if not winner_path.exists():
         raise SystemExit(f"winner file not found: {winner_path}")
 
     day = winner_day(folder, v.winner)
-    prior = posted_for_day(folder, day)
+    log = PostedLog(folder)
+    prior = log.posted_for_day(day)
     if prior and not args.force:
         raise SystemExit(
             f"already posted the {day} photo ({prior.get('winner')}, media "
@@ -145,14 +114,14 @@ def cmd_post(args) -> int:
         print("Skipped. No post is better than a bad post.")
         return 0
 
-    record = _publish(winner_path, v.caption, args.env)
+    record = _publish(ImageService(), winner_path, v.caption, args.env)
     record.update({
         "day": day,
         "winner": v.winner,
         "caption": v.caption,
         "posted_at": datetime.now(timezone.utc).isoformat(),
     })
-    append_posted(folder, record)
+    log.append(record)
     print(f"Posted {day}. media_id={record['media_id']} (via {record.get('host', '?')})")
     if record.get("permalink"):
         print(record["permalink"])
@@ -160,13 +129,12 @@ def cmd_post(args) -> int:
 
 
 def cmd_enqueue(args) -> int:
-    from . import postqueue
     folder = Path(args.folder).expanduser()
     verdict_path = Path(args.verdict).expanduser() if args.verdict else folder / "verdict.json"
     if not verdict_path.exists():
         raise SystemExit(f"no verdict at {verdict_path} — rank + write a 'queue' list first")
 
-    items = load_verdict(verdict_path).raw.get("queue") or []
+    items = Verdict.load(verdict_path).queue
     eligible = [e for e in items if (e.get("score") or 0) >= QUEUE_SCORE_MIN and e.get("caption")]
     below = [e for e in items if (e.get("score") or 0) < QUEUE_SCORE_MIN]
     missing_cap = [e for e in items if (e.get("score") or 0) >= QUEUE_SCORE_MIN and not e.get("caption")]
@@ -177,12 +145,12 @@ def cmd_enqueue(args) -> int:
             print(f"  {len(missing_cap)} at/above the bar are MISSING a caption — add one.")
         return 0
 
-    posted_files = {r.get("winner") for r in load_posted(folder)}
-    added = postqueue.enqueue(folder, eligible, already_posted=posted_files)
-    print(f"Queued {len(added)} photo(s) into {postqueue.queue_dir(folder)}:")
-    for r in added:
-        dupe = "  (kept over near-dupes)" if r.get("near_dupe_of") else ""
-        print(f"  {r['file']}  [{r['score']}]  shot {r['capture_date']}  — {r['caption']}{dupe}")
+    queue = Queue(folder)
+    added = queue.enqueue(eligible, already_posted=PostedLog(folder).winners())
+    print(f"Queued {len(added)} photo(s) into {queue.dir}:")
+    for e in added:
+        dupe = "  (kept over near-dupes)" if e.near_dupe_of else ""
+        print(f"  {e.file}  [{e.score}]  shot {e.capture_date}  — {e.caption}{dupe}")
     skipped = len(eligible) - len(added)
     if skipped:
         print(f"  ({skipped} skipped: already queued/posted or a near-dupe of a queued frame)")
@@ -192,7 +160,6 @@ def cmd_enqueue(args) -> int:
 
 
 def cmd_post_next(args) -> int:
-    from . import postqueue
     folder = Path(args.folder).expanduser()
 
     ok, reason = drip_gate(folder, datetime.now().astimezone(), force=args.force)
@@ -200,27 +167,27 @@ def cmd_post_next(args) -> int:
         print(f"Skipping: {reason}.")
         return 0
 
-    posted_files = {r.get("winner") for r in load_posted(folder)}
-    entry = postqueue.next_unposted(folder, posted_files)
+    queue = Queue(folder)
+    entry = queue.next_unposted(PostedLog(folder).winners())
     if not entry:
         print("Queue empty — nothing to post today. Skipping.")
         return 0
 
-    winner_path = postqueue.queue_dir(folder) / entry["file"]
+    winner_path = queue.dir / entry.file
     if not winner_path.exists():
         raise SystemExit(f"queued file missing from queue/: {winner_path}")
 
-    record = _publish(winner_path, entry["caption"], args.env)
+    record = _publish(ImageService(), winner_path, entry.caption, args.env)
     record.update({
-        "day": entry.get("capture_date"),
-        "winner": entry["file"],
-        "caption": entry["caption"],
+        "day": entry.capture_date,
+        "winner": entry.file,
+        "caption": entry.caption,
         "posted_at": datetime.now(timezone.utc).isoformat(),
         "source": "drip",
     })
-    append_posted(folder, record)
-    postqueue.mark_posted(folder, entry["file"])
-    print(f"Posted {entry['file']}. media_id={record['media_id']} (via {record.get('host', '?')})")
+    PostedLog(folder).append(record)
+    queue.mark_posted(entry.file)
+    print(f"Posted {entry.file}. media_id={record['media_id']} (via {record.get('host', '?')})")
     if record.get("permalink"):
         print(record["permalink"])
     return 0

@@ -1,12 +1,3 @@
-"""Instagram publish plumbing. Needs IG creds only — no Anthropic key.
-
-The two-call dance (create container -> poll -> publish), a public-URL upload
-so Meta's servers can fetch the image, and long-lived-token refresh.
-
-Network calls go through an injected `http` (a requests.Session by default),
-so tests pass a fake and nothing here touches the internet.
-"""
-
 from __future__ import annotations
 
 import base64
@@ -20,28 +11,19 @@ from .config import TOKEN_FILE, IGConfig
 
 GRAPH = "https://graph.instagram.com"
 API_VERSION = "v21.0"
+REFRESH_AFTER_DAYS = 30
 
 
 def _ok(r, label: str):
-    """Like raise_for_status, but surfaces Meta's JSON error and hides the token.
-
-    Meta returns the real reason (e.g. 'media could not be fetched') in the body;
-    the default HTTPError only shows the URL (which contains the access token).
-    """
+    """Raise on error, surfacing Meta's reason but not the token-bearing URL."""
     if r.status_code < 400:
         return r
     try:
-        body = r.json()
-        detail = body.get("error", body)
+        detail = r.json().get("error", r.json())
     except Exception:
         detail = (r.text or "")[:500]
     raise RuntimeError(f"Instagram {label} failed [{r.status_code}]: {detail}")
 
-# Refresh the 60-day token well before expiry; folded into every post run.
-REFRESH_AFTER_DAYS = 30
-
-
-# --------------------------------------------------------------------------- token
 
 @dataclass
 class Token:
@@ -53,7 +35,6 @@ class Token:
 
 
 def load_token(bootstrap: str, path: Path = TOKEN_FILE, now: datetime | None = None) -> Token:
-    """Load the cached token, seeding it from the .env value on first run."""
     now = now or datetime.now(timezone.utc)
     if path.exists():
         d = json.loads(path.read_text())
@@ -73,7 +54,6 @@ def save_token(tok: Token, path: Path = TOKEN_FILE) -> None:
 
 def refresh_if_stale(tok: Token, http, path: Path = TOKEN_FILE,
                      now: datetime | None = None) -> Token:
-    """Refresh via ig_refresh_token if older than REFRESH_AFTER_DAYS."""
     now = now or datetime.now(timezone.utc)
     if tok.age_days(now) < REFRESH_AFTER_DAYS:
         return tok
@@ -87,15 +67,10 @@ def refresh_if_stale(tok: Token, http, path: Path = TOKEN_FILE,
     return fresh
 
 
-# --------------------------------------------------------------------------- upload
-
-# Some anonymous hosts return an empty body / 403 to the default requests UA.
-_USER_AGENT = "oneshot/0.1 (personal photo poster)"
+_USER_AGENT = "oneshot/0.1 (personal photo poster)"   # some hosts 403 the default UA
 
 
 def _uguu(data: bytes, http, filename: str) -> str | None:
-    """uguu.se: fast anonymous host (files live ~3h). Direct URL Meta fetches
-    reliably. In practice the most Meta-friendly of the keyless hosts."""
     r = http.post(
         "https://uguu.se/upload",
         files={"files[]": (filename, data, "image/jpeg")},
@@ -103,14 +78,11 @@ def _uguu(data: bytes, http, filename: str) -> str | None:
         timeout=60,
     )
     r.raise_for_status()
-    body = r.json()
-    files = body.get("files") or []
+    files = r.json().get("files") or []
     return files[0]["url"] if files and files[0].get("url") else None
 
 
 def _tmpfiles(data: bytes, http, filename: str) -> str | None:
-    """tmpfiles.org: keyless, files live ~1h. The API returns a viewer URL;
-    Meta needs the direct-download form (/dl/ inserted after the host)."""
     r = http.post(
         "https://tmpfiles.org/api/v1/upload",
         files={"file": (filename, data, "image/jpeg")},
@@ -119,9 +91,7 @@ def _tmpfiles(data: bytes, http, filename: str) -> str | None:
     )
     r.raise_for_status()
     url = (r.json().get("data") or {}).get("url")
-    if not url:
-        return None
-    return url.replace("tmpfiles.org/", "tmpfiles.org/dl/", 1)
+    return url.replace("tmpfiles.org/", "tmpfiles.org/dl/", 1) if url else None   # Meta needs the direct-download form
 
 
 def _catbox(data: bytes, http, filename: str) -> str | None:
@@ -150,9 +120,6 @@ def _zero_x_zero(data: bytes, http, filename: str) -> str | None:
 
 
 def _imgbb(data: bytes, http, filename: str, key: str) -> str | None:
-    """imgbb: a real image host, free API key required. Image auto-deletes after
-    an hour. Reliable when its CDN (i.ibb.co) is healthy — but that CDN has been
-    seen serving too slowly for Meta's fetcher, so it is no longer tried first."""
     r = http.post(
         "https://api.imgbb.com/1/upload",
         params={"key": key, "expiration": 3600},
@@ -166,12 +133,7 @@ def _imgbb(data: bytes, http, filename: str, key: str) -> str | None:
 
 
 def host_chain(imgbb_key: str | None = None) -> list[tuple[str, "callable"]]:
-    """Ordered (name, upload_fn) hosts, most Meta-reliable first.
-
-    Order is empirical: uguu/tmpfiles fetch fast and cleanly for Meta; imgbb is
-    solid only when its CDN is fast; catbox is frequently refused by Meta (500)
-    and 0x0.st is often unreachable — both kept as last resorts.
-    """
+    """Public image hosts, ordered most Meta-reliable first (empirical)."""
     hosts: list[tuple[str, callable]] = [("uguu", _uguu), ("tmpfiles", _tmpfiles)]
     if imgbb_key:
         hosts.append(("imgbb", lambda d, h, f: _imgbb(d, h, f, imgbb_key)))
@@ -181,12 +143,8 @@ def host_chain(imgbb_key: str | None = None) -> list[tuple[str, "callable"]]:
 
 def upload_public(data: bytes, http, filename: str = "oneshot.jpg",
                   imgbb_key: str | None = None) -> str:
-    """Upload the staged JPEG to a public host so Meta can fetch it.
-
-    Returns the first URL that uploads. NOTE: a successful upload does not
-    guarantee Meta can fetch it — `publish_image` is what falls through hosts on
-    Meta's actual acceptance. Kept for callers that just need any public URL.
-    """
+    """First host that uploads. A successful upload doesn't guarantee Meta can
+    fetch it, so publish_image re-tries hosts on Meta's actual acceptance."""
     errors = []
     for name, fn in host_chain(imgbb_key):
         try:
@@ -194,12 +152,10 @@ def upload_public(data: bytes, http, filename: str = "oneshot.jpg",
             if url:
                 return url
             errors.append(f"{name}: empty response")
-        except Exception as e:  # noqa: BLE001 - try the next host
+        except Exception as e:
             errors.append(f"{name}: {e}")
     raise RuntimeError("all image hosts failed — " + "; ".join(errors))
 
-
-# --------------------------------------------------------------------------- IG two-call
 
 def create_container(cfg: IGConfig, token: str, image_url: str, caption: str, http) -> str:
     r = http.post(f"{GRAPH}/{API_VERSION}/{cfg.user_id}/media", params={
@@ -213,7 +169,6 @@ def create_container(cfg: IGConfig, token: str, image_url: str, caption: str, ht
 
 def wait_finished(container_id: str, token: str, http,
                   attempts: int = 20, delay: float = 3.0, sleep=time.sleep) -> None:
-    """Poll until FINISHED. Publishing a non-FINISHED container fails."""
     for _ in range(attempts):
         r = http.get(f"{GRAPH}/{API_VERSION}/{container_id}", params={
             "fields": "status_code",
@@ -252,14 +207,9 @@ def permalink(media_id: str, token: str, http) -> str | None:
 
 def publish_image(cfg: IGConfig, image: bytes, caption: str, http,
                   sleep=time.sleep, imgbb_key: str | None = None) -> dict:
-    """Full flow with a live (already-refreshed) token. Returns post record.
-
-    Falls through public hosts on Meta's actual acceptance, not merely on
-    upload success: a host can return a URL that Meta then can't fetch (slow CDN)
-    or refuses (blocked host). So for each host we upload AND try to create+finish
-    the container; only when that succeeds do we publish. This is what makes the
-    poster resilient when the first host is up but Meta-unfriendly.
-    """
+    """Retry hosts until Meta actually accepts one. A host can return a URL that
+    Meta then can't fetch, so each host must upload AND create+finish a container
+    before we publish."""
     token = cfg.access_token
     errors: list[str] = []
     for name, upload in host_chain(imgbb_key):
@@ -270,7 +220,7 @@ def publish_image(cfg: IGConfig, image: bytes, caption: str, http,
                 continue
             container = create_container(cfg, token, image_url, caption, http)
             wait_finished(container, token, http, sleep=sleep)
-        except Exception as e:  # noqa: BLE001 - Meta rejected/couldn't fetch; next host
+        except Exception as e:
             errors.append(f"{name}: {str(e)[:140]}")
             continue
         media_id = publish_container(cfg, token, container, http)

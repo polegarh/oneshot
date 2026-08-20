@@ -1,9 +1,3 @@
-"""Read and validate the verdict.json that Claude Code writes after ranking.
-
-Kept separate so both the CLI and tests share one parser. Defensive about
-markdown fences even though Claude Code writes the file directly.
-"""
-
 from __future__ import annotations
 
 import json
@@ -11,7 +5,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-_FENCE = re.compile(r"^```[a-zA-Z]*\n|\n```$")
+_FENCE = re.compile(r"^```[a-zA-Z]*\n|\n```$")   # tolerate stray markdown fences
 
 
 @dataclass
@@ -24,9 +18,7 @@ class Verdict:
 
 
 def parse_verdict(text: str) -> Verdict:
-    """Parse verdict text -> Verdict. Strips ``` fences, validates required keys."""
-    cleaned = text.strip()
-    cleaned = _FENCE.sub("", cleaned).strip()
+    cleaned = _FENCE.sub("", text.strip()).strip()
     try:
         data = json.loads(cleaned)
     except json.JSONDecodeError as e:

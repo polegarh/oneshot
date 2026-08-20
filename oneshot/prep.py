@@ -1,13 +1,3 @@
-"""`oneshot prep <folder>` — downscale a day's JPEGs into thumbnails.
-
-Claude Code then reads the thumbnails (cheap on context) to rank them.
-Writes <folder>/.thumbs/*.jpg and <folder>/.thumbs/manifest.json.
-
-The folder is a rolling inbox holding many days of frames, so `prep` can scope
-to a single capture day (`day=` a YYYY-MM-DD, or "latest") — otherwise you'd rank
-weeks of photos at once.
-"""
-
 from __future__ import annotations
 
 import json
@@ -22,8 +12,7 @@ def _day_of(src: Path) -> str | None:
 
 
 def frames_for_day(jpegs: list[Path], day: str | None) -> list[Path]:
-    """Filter frames to a capture day. `day` is a YYYY-MM-DD, or "latest" for the
-    most recent day present, or None to keep everything."""
+    """day is a YYYY-MM-DD, "latest" for the most recent day present, or None for all."""
     if not day:
         return jpegs
     if day == "latest":
@@ -35,7 +24,7 @@ def frames_for_day(jpegs: list[Path], day: str | None) -> list[Path]:
 
 
 def prep(folder: Path, day: str | None = None) -> dict:
-    """Downscale JPEGs in `folder` (optionally only one capture `day`); manifest."""
+    """Downscale a day's JPEGs into <folder>/.thumbs/ for stage-1 ranking."""
     folder = Path(folder)
     if not folder.is_dir():
         raise SystemExit(f"not a folder: {folder}")
@@ -53,13 +42,11 @@ def prep(folder: Path, day: str | None = None) -> dict:
 
     entries = []
     for src in scoped:
-        data = images.downscale(src)
-        thumb = thumbs_dir / src.name
-        thumb.write_bytes(data)
+        (thumbs_dir / src.name).write_bytes(images.downscale(src))
         ct = images.capture_time(src)
         entries.append({
             "file": src.name,
-            "thumb": str(thumb),
+            "thumb": str(thumbs_dir / src.name),
             "capture_time": ct.isoformat() if ct else None,
         })
 

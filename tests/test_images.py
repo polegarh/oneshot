@@ -56,18 +56,25 @@ def test_for_instagram_does_not_upscale_small_source(tmp_path):
     assert _photo_width(_img(svc.for_instagram(src))) <= 600 + 2
 
 
-def test_for_instagram_pads_tall_portrait_without_cropping(tmp_path):
-    src = make_jpeg(tmp_path / "tall.jpg", size=(2000, 5000))  # 0.4, far below 4:5
+def test_for_instagram_crops_tall_portrait_to_even_border(tmp_path):
+    src = make_jpeg(tmp_path / "tall.jpg", size=(2000, 5000), color=(20, 60, 120))  # 0.4, below 4:5
     im = _img(svc.for_instagram(src))
     w, h = im.size
     assert w / h >= images.IG_MIN_ASPECT - 1e-6
-    assert _white(im.getpixel((0, h // 2)))            # extra side matte = pad, not crop
+    # border is even on all four sides (crop, not pad): side margin == top margin
+    left = next(i for i in range(w) if not _white(im.getpixel((i, h // 2))))
+    top = next(i for i in range(h) if not _white(im.getpixel((w // 2, i))))
+    assert abs(left - top) <= 2
 
 
-def test_for_instagram_pads_ultrawide_into_bounds(tmp_path):
-    src = make_jpeg(tmp_path / "wide.jpg", size=(6000, 1200))  # 5.0, above 1.91
-    w, h = _dims(svc.for_instagram(src))
+def test_for_instagram_crops_ultrawide_into_bounds(tmp_path):
+    src = make_jpeg(tmp_path / "wide.jpg", size=(6000, 1200), color=(20, 60, 120))  # 5.0, above 1.91
+    im = _img(svc.for_instagram(src))
+    w, h = im.size
     assert w / h <= images.IG_MAX_ASPECT + 1e-6
+    left = next(i for i in range(w) if not _white(im.getpixel((i, h // 2))))
+    top = next(i for i in range(h) if not _white(im.getpixel((w // 2, i))))
+    assert abs(left - top) <= 2
 
 
 def test_detail_full_is_capped_and_crop_is_native(tmp_path):

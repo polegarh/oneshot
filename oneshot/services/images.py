@@ -70,6 +70,21 @@ def _to_srgb(img: Image.Image) -> Image.Image:
     return img.convert("RGB") if img.mode != "RGB" else img
 
 
+def _crop_to_ig_aspect(img: Image.Image) -> Image.Image:
+    """Center-crop only if the frame is outside Instagram's aspect window."""
+    w, h = img.size
+    ar = w / h
+    if ar < IG_MIN_ASPECT:              # too tall -> trim top/bottom
+        new_h = round(w / IG_MIN_ASPECT)
+        top = (h - new_h) // 2
+        return img.crop((0, top, w, top + new_h))
+    if ar > IG_MAX_ASPECT:              # too wide -> trim sides
+        new_w = round(h * IG_MAX_ASPECT)
+        left = (w - new_w) // 2
+        return img.crop((left, 0, left + new_w, h))
+    return img
+
+
 def _fit_long_edge(img: Image.Image, max_edge: int) -> Image.Image:
     w, h = img.size
     scale = max_edge / max(w, h)
@@ -97,9 +112,9 @@ class ImageService:
     """Renders photos for the two ranking stages and for upload. Instance config
     controls the Instagram output."""
 
-    def __init__(self, target_width: int = 1080, border_frac: float = 0.05, quality: int = 90):
+    def __init__(self, target_width: int = 1080, border_frac: float = 0.018, quality: int = 90):
         self.target_width = target_width
-        self.border_frac = border_frac
+        self.border_frac = border_frac      # thin, even hairline: ~1.7% of the long edge
         self.quality = quality
 
     def thumbnail(self, path: Path, max_edge: int = 768, quality: int = 80) -> bytes:
@@ -124,26 +139,20 @@ class ImageService:
 
     def _matte(self, img: Image.Image, border_frac: float, bg=(255, 255, 255),
                sharpen: bool = True) -> Image.Image:
-        """Whole frame on a white matte, never cropped. Frames outside IG's aspect
-        window get extra matte on the short axis instead of being cut."""
+        """A thin, even white frame on all four sides. Photos outside Instagram's
+        aspect window are first cropped to the nearest allowed ratio, so the border
+        stays perfectly uniform everywhere."""
+        img = _crop_to_ig_aspect(img)
         w, h = img.size
-        cw = self.target_width
-        margin = round(cw * border_frac)
-        inner_w = cw - 2 * margin
+        margin = round(self.target_width * border_frac)
+        inner = self.target_width - 2 * margin
 
-        min_h = math.ceil(cw / IG_MAX_ASPECT)     # ceil/floor keep the clamped
-        max_h = math.floor(cw / IG_MIN_ASPECT)    # aspect inside [4:5, 1.91]
-
-        scale = min(inner_w / w, 1.0)
-        canvas_h = min(max(round(h * scale) + 2 * margin, min_h), max_h)
-
-        inner_h = canvas_h - 2 * margin
-        scale = min(inner_w / w, inner_h / h, 1.0)
+        scale = min(inner / max(w, h), 1.0)
         nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
         photo = img.resize((nw, nh), Image.LANCZOS)
         if sharpen:
             photo = photo.filter(ImageFilter.UnsharpMask(radius=1.0, percent=60, threshold=2))
 
-        canvas = Image.new("RGB", (cw, canvas_h), bg)
-        canvas.paste(photo, ((cw - nw) // 2, (canvas_h - nh) // 2))
+        canvas = Image.new("RGB", (nw + 2 * margin, nh + 2 * margin), bg)
+        canvas.paste(photo, (margin, margin))
         return canvas

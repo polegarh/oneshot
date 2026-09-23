@@ -9,6 +9,7 @@ from oneshot import cli
 from oneshot.models import IGConfig
 from oneshot.services import ContainerStage, ImageService, PostedLog, Queue
 from oneshot.services import publish as pubmod
+from oneshot.services.publish import DeleteHandle, _public_item
 from tests.conftest import make_jpeg
 
 
@@ -57,7 +58,7 @@ class FakeIG:
         self.prepared += 1
         names = filenames or []
         items = [{"container_id": f"C{i}", "image_url": f"u{i}", "host": "0x0.st",
-                  "file": n, "delete": {"host": "0x0.st", "url": f"u{i}", "token": "T"}}
+                  "file": n, "delete": DeleteHandle("0x0.st", "T", url=f"u{i}")}
                  for i, n in enumerate(names)]
         # The real publisher owes a takedown for every image it uploads from the
         # moment it uploads it, and only hands that over when disown() is called.
@@ -67,11 +68,27 @@ class FakeIG:
     def staged_still_usable(self, items):
         return self.usable
 
+    def _build(self, n):
+        """What _container_for does per image: upload first, THEN the container.
+
+        The fake used to skip the upload, which is why nothing here could see a
+        stage discarded without adopting — the paths under test had no uploads
+        to orphan. A fake that does not do the thing under test cannot be the
+        evidence about it."""
+        items = []
+        for i in range(n):
+            handle = DeleteHandle("0x0.st", "T", url=f"live{i}")
+            self.uploads.append(handle)          # owed from the moment it uploads
+            items.append({"container_id": f"L{i}", "image_url": f"live{i}",
+                          "host": "0x0.st", "delete": handle})
+        return items
+
     def publish_carousel(self, images, caption, staged=None, sleep=None):
         self.publish_attempted = False
         self.adopt(staged)     # as the real one does: staged uploads are ours to delete
         self.staged_per_call.append(staged)
         self.caption = caption
+        items = staged or self._build(len(images) or 1)
         if self.fail_always or (staged and self.fail_staged):
             raise self.fail_with               # before publishing
         self.publish_attempted = True          # media_publish has now been sent
@@ -79,13 +96,15 @@ class FakeIG:
         if self.fail_after_publish:
             raise self.fail_with               # Instagram already has the post
         return {"media_id": "M1", "permalink": "https://instagram.com/p/M1",
-                "image_url": "u0", "host": "uguu", "carousel": True}
+                "image_url": "u0", "host": "uguu", "carousel": True,
+                "items": [_public_item(i) for i in items]}
 
     def publish(self, image, caption, sleep=None):
         """The single-image path. Same failure points as the carousel one, or the
         manual command's handling goes untested."""
         self.publish_attempted = False
         self.caption = caption
+        self._build(1)
         if self.fail_always:
             raise self.fail_with
         self.publish_attempted = True
@@ -158,7 +177,7 @@ def test_post_next_ignores_a_stage_that_aged_out(tmp_path, carousel):
     stale = datetime.now(timezone.utc) - timedelta(hours=pubmod.STAGE_SAFE_TTL_HOURS + 1)
     stage = ContainerStage(tmp_path)
     items = stage.load("A.JPG", ["A.JPG", "B.JPG"])
-    stage.save("A.JPG", ["A.JPG", "B.JPG"], items, now=stale)
+    stage.save("A.JPG", ["A.JPG", "B.JPG"], items, FakeIG(), now=stale)
     assert cli.main(["post-next", str(tmp_path), "--force"]) == 0
     assert carousel.published_with_staged is None
 

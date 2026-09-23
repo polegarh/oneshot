@@ -15,6 +15,7 @@ from oneshot import cli
 from oneshot.models import IGConfig
 from oneshot.services import publish
 from oneshot.services.library import Queue
+from oneshot.services.publish import DeleteHandle
 from tests.conftest import make_jpeg
 
 
@@ -60,7 +61,8 @@ def test_zero_x_zero_keeps_the_management_token_and_bounds_the_lifetime():
     up = publish._zero_x_zero(b"data", http, "x.jpg")
 
     assert up.url == "https://0x0.st/ab.jpg"
-    assert up.delete == {"host": "0x0.st", "url": "https://0x0.st/ab.jpg", "token": "TOK123"}
+    assert up.delete == {"host": "0x0.st", "url": "https://0x0.st/ab.jpg"}
+    assert up.delete.secret == "TOK123", "the token is kept, just not as a dict field"
     assert http.posts[0]["data"]["expires"] == str(publish.UPLOAD_EXPIRY_HOURS), (
         "without an expires field 0x0.st keeps the file for 30 days minimum, so "
         "a delete that fails leaves the image up for a month"
@@ -88,7 +90,8 @@ def test_catbox_is_undeletable_anonymously_and_deletable_with_a_userhash():
     assert "userhash" not in http.posts[0]["data"]
 
     owned = publish._catbox(b"data", http, "x.jpg", userhash="UH")
-    assert owned.delete == {"host": "catbox", "file": "ab.jpg", "userhash": "UH"}
+    assert owned.delete == {"host": "catbox", "file": "ab.jpg"}
+    assert owned.delete.secret == "UH"
     assert http.posts[1]["data"]["userhash"] == "UH"
 
 
@@ -112,9 +115,9 @@ def test_the_self_expiring_hosts_offer_nothing_to_delete():
 def test_delete_sends_what_each_host_documents():
     http = RecordingHTTP(lambda url, data: Resp(text="ok"))
     assert publish.delete_upload(
-        {"host": "0x0.st", "url": "https://0x0.st/ab.jpg", "token": "T"}, http) is True
+        DeleteHandle("0x0.st", "T", url="https://0x0.st/ab.jpg"), http) is True
     assert publish.delete_upload(
-        {"host": "catbox", "file": "ab.jpg", "userhash": "UH"}, http) is True
+        DeleteHandle("catbox", "UH", file="ab.jpg"), http) is True
 
     assert http.posts[0]["url"] == "https://0x0.st/ab.jpg"
     assert http.posts[0]["data"] == {"token": "T", "delete": ""}
@@ -125,22 +128,40 @@ def test_delete_sends_what_each_host_documents():
 @pytest.mark.parametrize("boom", [
     RuntimeError("host is down"),
     TimeoutError("the drip watchdog fired mid-cleanup"),
-    KeyboardInterrupt(),
+    ValueError("nonsense from the host"),
 ])
-def test_deleting_never_raises_whatever_goes_wrong(boom):
-    """Cleanup runs after the outcome of a post has been decided. An exception
-    escaping it would replace that outcome with a housekeeping error — and the
-    watchdog's TimeoutError is not an Exception, so catching Exception alone
-    would let exactly the one that matters through."""
+def test_ordinary_failures_are_swallowed(boom):
+    """Cleanup runs after the outcome of a post has been decided, so an exception
+    escaping it would replace that outcome with a housekeeping error.
+
+    TimeoutError is in this list on purpose, and `except Exception` is enough for
+    it: TimeoutError -> OSError -> Exception. The comment here used to claim the
+    opposite — that the watchdog's TimeoutError is not an Exception and so needed
+    BaseException. That was false. The behaviour was right and the reason written
+    next to it was wrong, which is the more durable kind of mistake: the next
+    person keeps the catch because of a justification that does not hold."""
     def explode(url, data):
         raise boom
 
     assert publish.delete_upload(
-        {"host": "0x0.st", "url": "u", "token": "T"}, RecordingHTTP(explode)) is False
+        DeleteHandle("0x0.st", "T", url="u"), RecordingHTTP(explode)) is False
+
+
+@pytest.mark.parametrize("boom", [KeyboardInterrupt(), SystemExit(1), GeneratorExit()])
+def test_the_three_that_must_still_get_through(boom):
+    """What BaseException actually added over Exception was these three, and they
+    are exactly the ones that should propagate. Swallowing KeyboardInterrupt made
+    Ctrl-C need one press per pending handle — a cleanup that fights the operator
+    trying to stop it."""
+    def explode(url, data):
+        raise boom
+
+    with pytest.raises(type(boom)):
+        publish.delete_upload(DeleteHandle("0x0.st", "T", url="u"), RecordingHTTP(explode))
 
 
 def test_an_unknown_host_is_reported_not_guessed():
-    assert publish.delete_upload({"host": "somewhere-new"}, RecordingHTTP(None)) is False
+    assert publish.delete_upload(DeleteHandle("somewhere-new"), RecordingHTTP(None)) is False
     assert publish.delete_upload(None, RecordingHTTP(None)) is False
 
 
@@ -186,7 +207,7 @@ def test_the_publisher_owes_a_takedown_from_the_moment_it_uploads():
     finally:
         mod.host_chain = original
 
-    assert pub.uploads == [{"host": "0x0.st", "url": "https://0x0.st/a.jpg", "token": "T"}], (
+    assert pub.uploads == [DeleteHandle("0x0.st", "T", url="https://0x0.st/a.jpg")], (
         "the upload happened, so the takedown is owed even though no container "
         "was ever built from it"
     )
@@ -194,9 +215,9 @@ def test_the_publisher_owes_a_takedown_from_the_moment_it_uploads():
 
 def test_release_empties_what_is_owed_and_reports_how_many():
     pub = _publisher(RecordingHTTP(lambda url, data: Resp(text="ok")))
-    pub.uploads = [{"host": "0x0.st", "url": "u1", "token": "T"},
-                   {"host": "catbox", "file": "f", "userhash": "UH"},
-                   {"host": "uguu"}]                       # nothing to delete
+    pub.uploads = [DeleteHandle("0x0.st", "T", url="u1"),
+                   DeleteHandle("catbox", "UH", file="f"),
+                   DeleteHandle("uguu")]                   # nothing to delete
     assert pub.release() == 2
     assert pub.uploads == []
     assert pub.release() == 0, "a second release must not double-delete"
@@ -204,10 +225,10 @@ def test_release_empties_what_is_owed_and_reports_how_many():
 
 def test_adopt_and_disown_move_the_obligation():
     pub = _publisher(RecordingHTTP(lambda url, data: Resp(text="ok")))
-    items = [{"container_id": "C0", "delete": {"host": "0x0.st", "url": "u", "token": "T"}},
+    items = [{"container_id": "C0", "delete": DeleteHandle("0x0.st", "T", url="u")},
              {"container_id": "C1"}]
     pub.adopt(items)
-    assert pub.uploads == [{"host": "0x0.st", "url": "u", "token": "T"}]
+    assert pub.uploads == [DeleteHandle("0x0.st", "T", url="u")]
     pub.adopt(items)
     assert len(pub.uploads) == 1, "adopting the same stage twice must not queue it twice"
     pub.disown(items)
@@ -220,7 +241,7 @@ def test_the_returned_record_carries_no_delete_secret():
     Those would then sit in a plaintext log, one line per post, forever."""
     pub = _publisher(RecordingHTTP(_host_then_meta("x")))
     staged = [{"container_id": "C0", "image_url": "u", "host": "0x0.st",
-               "delete": {"host": "0x0.st", "url": "u", "token": "SECRET"}}]
+               "delete": DeleteHandle("0x0.st", "SECRET", url="u")}]
     record = pub.publish_carousel([], "caption", staged=staged)
 
     assert "SECRET" not in repr(record)
@@ -291,15 +312,15 @@ def test_a_preflight_that_fails_before_saving_deletes_what_it_uploaded(tmp_path,
     monkeypatch.setattr(ContainerStage, "save",
                         lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
     assert cli.main(["preflight", str(tmp_path)]) == 1
-    assert queued.released == [{"host": "0x0.st", "url": "u0", "token": "T"},
-                               {"host": "0x0.st", "url": "u1", "token": "T"}]
+    assert queued.released[:2] == [DeleteHandle("0x0.st", "T", url="u0"),
+                                   DeleteHandle("0x0.st", "T", url="u1")]
 
 
 def test_posting_deletes_the_staged_uploads(tmp_path, queued):
     cli.main(["preflight", str(tmp_path)])
     assert cli.main(["post-next", str(tmp_path), "--force"]) == 0
-    assert queued.released == [{"host": "0x0.st", "url": "u0", "token": "T"},
-                               {"host": "0x0.st", "url": "u1", "token": "T"}]
+    assert queued.released[:2] == [DeleteHandle("0x0.st", "T", url="u0"),
+                                   DeleteHandle("0x0.st", "T", url="u1")]
 
 
 def test_a_post_that_may_be_live_still_deletes_its_uploads(tmp_path, monkeypatch):
@@ -309,11 +330,11 @@ def test_a_post_that_may_be_live_still_deletes_its_uploads(tmp_path, monkeypatch
     make_jpeg(tmp_path / "A.JPG", capture=datetime(2026, 8, 2))
     Queue(tmp_path).enqueue([{"file": "A.JPG", "score": 9, "caption": "a"}])
     ig = FakeIG(fail_after_publish=True)
-    ig.uploads = [{"host": "0x0.st", "url": "u", "token": "T"}]
+    ig.uploads = [DeleteHandle("0x0.st", "T", url="u")]
     monkeypatch.setattr(cli, "_publisher", lambda env: ig)
 
     assert cli.main(["post-next", str(tmp_path), "--force"]) == 1
-    assert ig.released == [{"host": "0x0.st", "url": "u", "token": "T"}]
+    assert DeleteHandle("0x0.st", "T", url="u") in ig.released
 
 
 def test_a_discarded_stage_is_adopted_before_it_is_cleared(tmp_path, queued):
@@ -322,10 +343,13 @@ def test_a_discarded_stage_is_adopted_before_it_is_cleared(tmp_path, queued):
     cli.main(["preflight", str(tmp_path)])
     queued.usable = False                  # Meta says the containers are gone
     assert cli.main(["post-next", str(tmp_path), "--force"]) == 0
-    assert {tuple(sorted(h.items())) for h in queued.released} >= {
-        tuple(sorted({"host": "0x0.st", "url": "u0", "token": "T"}.items())),
-        tuple(sorted({"host": "0x0.st", "url": "u1", "token": "T"}.items())),
-    }
+    # Equality, not a superset. A `>=` here passed before the fake built any
+    # containers of its own, so it said nothing about what else was released —
+    # a loose assertion that happens to be safe also happens to hide the gap.
+    assert queued.released == [DeleteHandle("0x0.st", "T", url="u0"),
+                               DeleteHandle("0x0.st", "T", url="u1"),
+                               DeleteHandle("0x0.st", "T", url="live0"),
+                               DeleteHandle("0x0.st", "T", url="live1")]
 
 
 def test_the_userhash_reaches_the_publisher_from_the_env_file(tmp_path, monkeypatch):
@@ -341,3 +365,135 @@ def test_the_userhash_reaches_the_publisher_from_the_env_file(tmp_path, monkeypa
 
     pub = cli._publisher(str(env))
     assert pub.catbox_userhash == "UH"
+
+
+# --------------------------------------------------------------------------
+# B1: the guard is on the value, not on each consumer
+# --------------------------------------------------------------------------
+
+def test_a_handle_redacts_itself_however_it_is_rendered():
+    """The previous version scrubbed ONE consumer — the record written to
+    posted.jsonl. Four sibling paths leaked the same value anyway: the
+    single-image record, preflight printing an item, the all-hosts-failed error
+    naming self.uploads, and delete_upload printing what it was given. Fixing
+    each would have left the fifth.
+
+    This is why print matters as much as the log file: BOTH launchd plists send
+    StandardOutPath and StandardErrorPath to .drip.log, appended forever and
+    never rotated. Stdout in this system is a second plaintext log."""
+    h = DeleteHandle("0x0.st", "SUPERSECRET", url="https://0x0.st/a.jpg")
+
+    renderings = [
+        repr(h), str(h), f"{h}", "%s" % (h,), format(h),
+        repr({"delete": h}), repr([h]), repr({"item": {"delete": h}}),   # nested
+        str(Exception(f"all hosts failed — {[h]}")),
+    ]
+    for text in renderings:
+        assert "SUPERSECRET" not in text, f"leaked through: {text}"
+        assert "0x0.st" in text, "redacting must not make the handle unidentifiable"
+
+
+def test_a_handle_carries_no_secret_into_json():
+    """The other way out. The secret is not a dict item, so a handle that escapes
+    into a record serialises without it — no exception, nothing to catch, and
+    nothing leaked. Deliberately not made to raise: the only JSON write on the
+    publish path is the posted-log line that prevents a double post."""
+    import json
+    blob = json.dumps({"items": [{"container_id": "C0",
+                                  "delete": DeleteHandle("catbox", "USERHASH", file="a.jpg")}]})
+    assert "USERHASH" not in blob
+    assert json.loads(blob)["items"][0]["delete"] == {"host": "catbox", "file": "a.jpg"}
+
+
+def test_the_secret_survives_a_round_trip_through_the_stage(tmp_path):
+    """Redaction must not cost the thing its whole purpose. The stage is the one
+    writer that reveals a handle, and what it reads back can still delete."""
+    from oneshot.services.publish import AlreadyReleased, ContainerStage
+
+    stage = ContainerStage(tmp_path)
+    handle = DeleteHandle("catbox", "USERHASH", file="a.jpg")
+    stage.save("A.JPG", ["A.JPG"], [{"container_id": "C0", "delete": handle}], AlreadyReleased())
+
+    assert "USERHASH" in stage.path.read_text(), "the stage is where the secret lives"
+    assert oct(stage.path.stat().st_mode)[-3:] == "600", (
+        "the file holding every delete secret specified no mode at all before: "
+        "0644 under umask 022, 0664 under 002, 0600 under 077 — and a packaged "
+        "app does not inherit the launching shell's umask"
+    )
+
+    back = stage.load("A.JPG", ["A.JPG"])
+    assert back[0]["delete"].secret == "USERHASH"
+    http = RecordingHTTP(lambda url, data: Resp(text="ok"))
+    assert publish.delete_upload(back[0]["delete"], http) is True
+    assert http.posts[0]["data"]["userhash"] == "USERHASH"
+
+
+def test_the_token_file_is_not_world_readable(tmp_path):
+    """Same shape, same fix: a long-lived Instagram access token."""
+    store = publish.TokenStore(tmp_path / "tok.json")
+    store.load("SEED", now=datetime(2026, 9, 23))
+    assert oct((tmp_path / "tok.json").stat().st_mode)[-3:] == "600"
+
+
+# --------------------------------------------------------------------------
+# B2: guard where the record is DESTROYED
+# --------------------------------------------------------------------------
+
+def test_destroying_a_stage_record_requires_naming_who_inherits_it():
+    """adopt/disown were right at the call sites and three of four discard paths
+    never called them. Making the adopter a required argument is what makes those
+    three impossible to write, rather than merely wrong."""
+    import inspect
+    from oneshot.services.publish import ContainerStage
+
+    for name in ("clear", "save"):
+        params = inspect.signature(getattr(ContainerStage, name)).parameters
+        assert "into" in params, f"{name} must name an adopter"
+        assert params["into"].default is inspect.Parameter.empty, (
+            f"{name}(into=...) with a default is a rule you can forget; without "
+            "one it is a rule you cannot"
+        )
+
+
+def _stage_with_uploads(tmp_path, files=("A.JPG", "B.JPG"), when=None):
+    from oneshot.services.publish import ContainerStage
+    stage = ContainerStage(tmp_path)
+    items = [{"container_id": f"C{i}", "image_url": f"u{i}", "host": "0x0.st", "file": f,
+              "delete": DeleteHandle("0x0.st", "T", url=f"u{i}")}
+             for i, f in enumerate(files)]
+    stage.save(files[0], list(files), items, publish.AlreadyReleased(),
+               **({"now": when} if when else {}))
+    return stage
+
+
+@pytest.mark.parametrize("why,files,age_hours", [
+    ("aged past its TTL", ("A.JPG", "B.JPG"), publish.STAGE_SAFE_TTL_HOURS + 1),
+    ("its file list changed", ("A.JPG", "Z.JPG"), 0),
+])
+def test_a_stage_that_load_refuses_is_still_deleted_later(tmp_path, queued, why,
+                                                          files, age_hours):
+    """load() refusing a stage does not remove it — it just stops anyone reading
+    it. The record sits on disk with live uploads behind it until something
+    clears it, and before this change that clear destroyed the handles.
+
+    catbox is why this is not academic: the image stays up until two years after
+    its last view, and the userhash that could have recalled it has been deleted
+    along with the record. An expiry on the upload does not save that one."""
+    from datetime import timedelta, timezone
+    when = datetime.now(timezone.utc) - timedelta(hours=age_hours)
+    _stage_with_uploads(tmp_path, files, when=when)
+
+    assert cli.main(["post-next", str(tmp_path), "--force"]) == 0
+    orphans = [h for h in (queued.released or []) if h["url"] in ("u0", "u1")]
+    assert orphans, f"a stage refused because {why} left its uploads with nothing to delete them"
+
+
+def test_preflight_force_over_a_live_stage_deletes_what_it_replaces(tmp_path, queued):
+    """The fourth path, and the only one where the record is destroyed by a
+    write rather than a clear."""
+    cli.main(["preflight", str(tmp_path)])
+    assert cli.main(["preflight", str(tmp_path), "--force"]) == 0
+    assert queued.released == [DeleteHandle("0x0.st", "T", url="u0"),
+                               DeleteHandle("0x0.st", "T", url="u1")], (
+        "the containers the rebuild displaced still had images behind them"
+    )

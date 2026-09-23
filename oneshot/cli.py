@@ -12,7 +12,8 @@ from .config import load_env, photos_dir
 from .models import MAX_CAROUSEL_ITEMS, IGConfig, Verdict
 from .services.publish import CONTAINER_TTL_HOURS, PublishAttempted
 from .services import (
-    ContainerStage, ImageService, InstagramPublisher, PostedLog, Queue, TokenStore,
+    AlreadyReleased, ContainerStage, ImageService, InstagramPublisher, PostedLog, Queue,
+    TokenStore,
     build_session, capture_time, prep,
 )
 
@@ -188,7 +189,7 @@ def record_uncertain(folder: Path, exc: Exception, *, day, winner, files,
         "outcome_unknown": str(exc),
     })
     try:
-        ContainerStage(folder).clear(winner)
+        ContainerStage(folder).clear(winner, AlreadyReleased())
     except Exception as clear_exc:
         print(f"  (could not clear the preflight stage: {clear_exc})", flush=True)
     print(f"UNCERTAIN for {winner}: {exc}. It may have published — not retrying. "
@@ -229,8 +230,7 @@ def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,
         staged = stage.load(entry.file, entry.files)
         if staged and not pub.staged_still_usable(staged):
             print("Preflight containers are no longer usable — rebuilding.")
-            pub.adopt(staged)        # expired containers, but the images are still up
-            stage.clear(entry.file)
+            stage.clear(entry.file, pub)     # expired containers, but the images are still up
             staged = None
 
         print(f"Publishing carousel of {len(paths)} "
@@ -247,10 +247,13 @@ def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,
             if pub.publish_attempted or not staged:
                 raise
             print("Staged carousel failed before publishing — rebuilding containers, one retry.")
-            pub.adopt(staged)
-            stage.clear(entry.file)
+            stage.clear(entry.file, pub)
             record = pub.publish_carousel(images.for_instagram_group(paths), entry.post_caption)
-        stage.clear(entry.file)      # inside the block: a failure here is still maybe-live
+        # Inside the block: a failure here is still maybe-live. And this clear is
+        # the one that matters for retention — when `staged` was None because the
+        # stage had aged out or its file list had changed, the record is still on
+        # disk with live uploads behind it, and this is what destroys it.
+        stage.clear(entry.file, pub)
         return record
 
 
@@ -469,7 +472,9 @@ def cmd_preflight(args) -> int:
             items = pub.prepare_items(images, entry.files)
             for item in items:
                 print(f"  {item['file']}: container {item['container_id']} via {item['host']}")
-            stage.save(entry.file, entry.files, items)
+            # --force over a live stage displaces containers whose uploads are
+            # still up; save hands them back so this run takes them down.
+            stage.save(entry.file, entry.files, items, pub)
             pub.disown(items)    # on disk now; the run that posts them deletes them
     except Exception as exc:
         print(f"Preflight FAILED for {entry.file}: {exc}", flush=True)

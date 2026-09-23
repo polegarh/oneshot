@@ -101,6 +101,7 @@ class TokenStore:
             "access_token": tok.access_token,
             "obtained_at": tok.obtained_at.isoformat(),
         }))
+        self.path.chmod(0o600)      # a long-lived Instagram token; same reasoning as ContainerStage
 
     def refresh_if_stale(self, tok: Token, http, now: datetime | None = None) -> Token:
         now = now or datetime.now(timezone.utc)
@@ -114,6 +115,61 @@ class TokenStore:
         fresh = Token(r.json()["access_token"], now)
         self.save(fresh)
         return fresh
+
+
+class DeleteHandle(dict):
+    """What it takes to delete one upload, with the secret kept OUT of the dict.
+
+    The scrub this replaces guarded one consumer: the record appended to
+    posted.jsonl. Four sibling paths leaked the same value anyway — the
+    single-image publish() record, preflight printing an item, the all-hosts-
+    failed error naming self.uploads, and delete_upload printing what it was
+    given. Guarding each of those would have left the fifth.
+
+    So the guard is on the value. Two mechanisms, because there are two ways out:
+
+    TEXT. __repr__ and __str__ redact, which covers print, f-strings, tracebacks,
+    %-formatting and any repr of a container holding one — a dict or list repr
+    calls repr() on its values. This matters more than it looks: BOTH launchd
+    plists point StandardOutPath and StandardErrorPath at .drip.log, appended
+    forever and never rotated, so stdout in this system is not transient. It is a
+    second plaintext log.
+
+    JSON. The secret is not a dict item, so json.dumps of a handle that escapes
+    into a record emits its host and URL and nothing else. It is stored by
+    revealing it explicitly, which ContainerStage.save is the only caller to do.
+    Deliberately NOT done by making json refuse a handle: the only JSON write on
+    the publish path is the posted-log line that prevents a double post, and an
+    exception there would trade a leak for the bug #2 exists to stop."""
+
+    REDACTED = "\u2026redacted\u2026"
+
+    def __init__(self, host: str, secret: str | None = None, **fields):
+        super().__init__(host=host, **fields)
+        self._secret = secret
+
+    @property
+    def secret(self) -> str | None:
+        return self._secret
+
+    def reveal(self) -> dict:
+        """The persistable form, secret included. ContainerStage.save is the one
+        caller: everything else works from the handle itself."""
+        return dict(self, secret=self._secret)
+
+    @classmethod
+    def restore(cls, stored: dict | None) -> "DeleteHandle | None":
+        """Rebuild a handle read back off the stage."""
+        if not stored:
+            return None
+        fields = {k: v for k, v in stored.items() if k not in ("host", "secret")}
+        return cls(stored.get("host"), stored.get("secret"), **fields)
+
+    def __repr__(self) -> str:
+        shown = ", ".join(f"{k}={v!r}" for k, v in self.items())
+        return f"DeleteHandle({shown}, secret={self.REDACTED})"
+
+    __str__ = __repr__
 
 
 @dataclass(frozen=True)
@@ -176,7 +232,7 @@ def _catbox(data: bytes, http, filename: str, userhash: str | None = None) -> Up
     url = r.text.strip()
     if not url.startswith("http"):
         return None
-    handle = ({"host": "catbox", "file": url.rsplit("/", 1)[-1], "userhash": userhash}
+    handle = (DeleteHandle("catbox", userhash, file=url.rsplit("/", 1)[-1])
               if userhash else None)
     return Upload(url, "catbox", handle)
 
@@ -197,7 +253,7 @@ def _zero_x_zero(data: bytes, http, filename: str) -> Upload | None:
     if not url.startswith("http"):
         return None
     token = (getattr(r, "headers", None) or {}).get("X-Token")
-    handle = {"host": "0x0.st", "url": url, "token": token} if token else None
+    handle = DeleteHandle("0x0.st", token, url=url) if token else None
     return Upload(url, "0x0.st", handle)
 
 
@@ -216,15 +272,15 @@ def _imgbb(data: bytes, http, filename: str, key: str) -> Upload | None:
     return Upload(body["data"]["url"], "imgbb")            # already expires in 1h
 
 
-def _delete_zero_x_zero(handle: dict, http) -> None:
-    r = http.post(handle["url"], data={"token": handle["token"], "delete": ""},
+def _delete_zero_x_zero(handle: DeleteHandle, http) -> None:
+    r = http.post(handle["url"], data={"token": handle.secret, "delete": ""},
                   headers={"User-Agent": _USER_AGENT}, timeout=DELETE_TIMEOUT)
     r.raise_for_status()
 
 
-def _delete_catbox(handle: dict, http) -> None:
+def _delete_catbox(handle: DeleteHandle, http) -> None:
     r = http.post("https://catbox.moe/user/api.php",
-                  data={"reqtype": "deletefiles", "userhash": handle["userhash"],
+                  data={"reqtype": "deletefiles", "userhash": handle.secret,
                         "files": handle["file"]},
                   headers={"User-Agent": _USER_AGENT}, timeout=DELETE_TIMEOUT)
     r.raise_for_status()
@@ -253,11 +309,13 @@ def delete_upload(handle: dict, http) -> bool:
             return False
         deleter(handle, http)
         return True
-    except BaseException:
-        # BaseException on purpose: the drip runs under a SIGALRM watchdog, and a
-        # TimeoutError raised inside this cleanup would propagate out of the
-        # `finally` that called it and overwrite the real result. The budget is
-        # bounded instead by DELETE_TIMEOUT on each request.
+    except Exception:
+        # Exception, not BaseException. The watchdog raises TimeoutError, and
+        # TimeoutError -> OSError -> Exception, so this already swallows it —
+        # which is the point, since this runs in a `finally` after the outcome is
+        # decided and must not replace it. BaseException would have added only
+        # GeneratorExit, KeyboardInterrupt and SystemExit: exactly the three that
+        # should propagate. It made Ctrl-C need one press per pending handle.
         return False
 
 
@@ -532,6 +590,18 @@ class InstagramPublisher:
             return None
 
 
+class AlreadyReleased:
+    """An adopter for the one case where there is nothing left to inherit.
+
+    cli.record_uncertain clears the stage AFTER the boundary has released every
+    upload the attempt held, so the handles in that record are already spent.
+    This says so out loud instead of letting a bare clear() mean it by omission —
+    which is exactly how three of the four discard paths went wrong."""
+
+    def adopt(self, items) -> None:
+        return None
+
+
 class ContainerStage:
     """Item containers built ahead of the drip window and remembered on disk.
 
@@ -555,21 +625,85 @@ class ContainerStage:
     def _write(self, data: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(data, indent=2))
+        # This file holds the only copy of the delete secrets, so it is given a
+        # mode rather than left to inherit one. The code specified nothing
+        # before: measured 0644 under umask 022, 0664 under 002, 0600 under 077 —
+        # and a packaged app does not inherit the launching shell's umask at all,
+        # so there was no guaranteed mode, which is worse than any one of those.
+        self.path.chmod(0o600)
 
-    def save(self, cover: str, files: list[str], items: list[dict],
-             now: datetime | None = None) -> None:
+    @staticmethod
+    def _stored(items: list[dict]) -> list[dict]:
+        """The one place a delete secret is unwrapped for writing."""
+        out = []
+        for item in items:
+            row = dict(item)
+            handle = row.get("delete")
+            if isinstance(handle, DeleteHandle):
+                row["delete"] = handle.reveal()
+            elif handle is None:
+                row.pop("delete", None)
+            out.append(row)
+        return out
+
+    @staticmethod
+    def _rehydrate(items) -> list[dict]:
+        """Stored rows back into working ones. An item that never had a delete
+        handle keeps no `delete` key at all, so a single post's stage reads back
+        exactly as it did before any of this existed."""
+        out = []
+        for stored in items or []:
+            row = dict(stored)
+            handle = DeleteHandle.restore(row.get("delete"))
+            if handle is None:
+                row.pop("delete", None)
+            else:
+                row["delete"] = handle
+            out.append(row)
+        return out
+
+    @staticmethod
+    def _displace(data: dict, cover: str, into) -> list[dict]:
+        items = ContainerStage._rehydrate((data.get(cover) or {}).get("items"))
+        into.adopt(items)
+        return items
+
+    def save(self, cover: str, files: list[str], items: list[dict], into,
+             now: datetime | None = None) -> list[dict]:
+        """Stage these containers, handing whatever this displaces to `into`.
+
+        `into` is not optional, and that is the whole point — see clear()."""
         data = self._all()
+        displaced = self._displace(data, cover, into)
         data[cover] = {
             "created_at": (now or datetime.now(timezone.utc)).isoformat(),
             "files": list(files),
-            "items": list(items),
+            "items": self._stored(items),
         }
         self._write(data)
+        return displaced
 
-    def clear(self, cover: str) -> None:
+    def clear(self, cover: str, into) -> list[dict]:
+        """Forget this stage, handing what it held to `into`.
+
+        `into` is a required argument because destroying the record is the only
+        moment the uploads behind it can be orphaned, and four operations destroy
+        one: an explicit clear, a stage aged past its TTL, a stage whose file list
+        no longer matches, and `preflight --force` overwriting a live one. Three
+        of those never adopted. The handles went with the record, and for catbox
+        that is final — the image stays up until two years after its last view and
+        the userhash that could have recalled it has been deleted.
+
+        Adopting first was the rule, and the rule was kept at one site out of
+        four. Making the adopter an argument is what makes the other three
+        impossible to write: there is no way to destroy the record without naming
+        who inherits what it held."""
         data = self._all()
-        if data.pop(cover, None) is not None:
+        displaced = self._displace(data, cover, into)
+        if displaced or cover in data:
+            data.pop(cover, None)
             self._write(data)
+        return displaced
 
     def load(self, cover: str, files: list[str], now: datetime | None = None,
              ttl_hours: float = STAGE_SAFE_TTL_HOURS) -> list[dict] | None:
@@ -591,5 +725,5 @@ class ContainerStage:
         age_h = ((now or datetime.now(timezone.utc)) - created).total_seconds() / 3600
         if age_h >= ttl_hours:
             return None
-        items = rec.get("items") or []
-        return items if all(i.get("container_id") for i in items) else None
+        items = self._rehydrate(rec.get("items"))
+        return items if items and all(i.get("container_id") for i in items) else None

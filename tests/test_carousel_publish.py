@@ -136,6 +136,19 @@ def test_staged_still_usable_is_false_when_the_status_call_fails():
 
 # --- the stage on disk -------------------------------------------------------
 
+class _Sink:
+    """Collects what a stage operation displaces, so a test can see it."""
+
+    def __init__(self):
+        self.taken = []
+
+    def adopt(self, items):
+        self.taken += [i["delete"] for i in items or [] if i.get("delete")]
+
+
+_SINK = _Sink()
+
+
 def _stage(tmp_path):
     return ContainerStage(tmp_path)
 
@@ -145,13 +158,13 @@ ITEMS = [{"container_id": "C1", "image_url": "u", "host": "uguu", "file": "A.JPG
 
 def test_stage_roundtrips(tmp_path):
     s = _stage(tmp_path)
-    s.save("A.JPG", ["A.JPG"], ITEMS, now=NOW)
+    s.save("A.JPG", ["A.JPG"], ITEMS, _SINK, now=NOW)
     assert s.load("A.JPG", ["A.JPG"], now=NOW) == ITEMS
 
 
 def test_stage_is_refused_once_it_is_too_old_to_trust(tmp_path):
     s = _stage(tmp_path)
-    s.save("A.JPG", ["A.JPG"], ITEMS, now=NOW)
+    s.save("A.JPG", ["A.JPG"], ITEMS, _SINK, now=NOW)
     fresh = NOW + timedelta(hours=publish.STAGE_SAFE_TTL_HOURS - 1)
     stale = NOW + timedelta(hours=publish.STAGE_SAFE_TTL_HOURS)
     assert s.load("A.JPG", ["A.JPG"], now=fresh) == ITEMS
@@ -164,15 +177,15 @@ def test_stage_safety_margin_sits_inside_metas_expiry():
 
 def test_stage_is_refused_when_the_post_changed(tmp_path):
     s = _stage(tmp_path)
-    s.save("A.JPG", ["A.JPG", "B.JPG"], ITEMS, now=NOW)
+    s.save("A.JPG", ["A.JPG", "B.JPG"], ITEMS, _SINK, now=NOW)
     assert s.load("A.JPG", ["A.JPG", "C.JPG"], now=NOW) is None
 
 
 def test_stage_clear_and_missing_reads_are_quiet(tmp_path):
     s = _stage(tmp_path)
     assert s.load("NOPE.JPG", ["NOPE.JPG"], now=NOW) is None
-    s.save("A.JPG", ["A.JPG"], ITEMS, now=NOW)
-    s.clear("A.JPG")
+    s.save("A.JPG", ["A.JPG"], ITEMS, _SINK, now=NOW)
+    s.clear("A.JPG", _SINK)
     assert s.load("A.JPG", ["A.JPG"], now=NOW) is None
 
 

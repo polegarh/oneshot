@@ -109,6 +109,17 @@ The token auto-refreshes past 30 days and caches in `~/.oneshot/ig_token.json`.
 - **The queue is originals.** Enqueue copies untouched originals + captions into
   `queue/`; the matte/quality transform happens at upload, so tweaking the look
   applies to everything automatically.
+- **Related frames post together.** Frames the ranker flags `near_dupe_of:<file>`
+  used to be thinned to the best one. They are now gathered into a single
+  **carousel** post (best frame first, up to 10) with one caption in the
+  ringmaster voice — see RUBRIC.md. A cluster of one is an ordinary single post,
+  unchanged.
+- **Carousels are prepared in advance.** `oneshot preflight` renders, uploads and
+  creates every item's Instagram container hours before the post, so `post-next`
+  only has to create the parent container and publish. `setup-scheduler` installs
+  it alongside the drip. Instagram expires containers after 24h; the drip asks
+  Instagram whether each one is still good and rebuilds any that aged out, so a
+  stale container costs a slower post, never a broken one.
 
 ## Configuration
 

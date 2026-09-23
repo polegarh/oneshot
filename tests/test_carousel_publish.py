@@ -1,0 +1,181 @@
+"""Carousel publishing: the per-item seam, the preflight stage, and expiry."""
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from oneshot.models import IGConfig
+from oneshot.services import publish
+from oneshot.services.publish import ContainerStage
+from tests.test_publish import FakeHTTP, FakeResp
+
+NOW = datetime(2026, 9, 20, 12, 0, tzinfo=timezone.utc)
+NEVER_SLEEP = lambda *_: None
+
+
+def _publisher(http):
+    return publish.InstagramPublisher(IGConfig(user_id="123", access_token="LIVE"), http)
+
+
+def _uguu(url="https://h.uguu.se/a.jpg"):
+    return FakeResp({"success": True, "files": [{"url": url}]})
+
+
+def test_carousel_creates_item_containers_then_a_parent_then_publishes():
+    created = []
+
+    def handler(method, url, params):
+        if "uguu.se" in url:
+            return _uguu()
+        if url.endswith("/123/media"):
+            created.append(params)
+            return FakeResp({"id": f"C{len(created)}"})
+        if method == "GET" and url.rsplit("/", 1)[-1].startswith("C"):
+            return FakeResp({"status_code": "FINISHED"})
+        if url.endswith("/media_publish"):
+            assert params["creation_id"] == "C3"
+            return FakeResp({"id": "MEDIA9"})
+        if url.endswith("/MEDIA9"):
+            return FakeResp({"permalink": "https://instagram.com/p/MEDIA9"})
+        raise AssertionError(f"unexpected {method} {url}")
+
+    rec = _publisher(FakeHTTP(handler)).publish_carousel(
+        [b"one", b"two"], "roll up", sleep=NEVER_SLEEP)
+
+    items, parent = created[:2], created[2]
+    assert all(i["is_carousel_item"] == "true" for i in items)
+    assert all("children" not in i for i in items)
+    assert parent["media_type"] == "CAROUSEL"
+    assert parent["children"] == "C1,C2"
+    assert parent["caption"] == "roll up"
+    assert "is_carousel_item" not in parent
+    assert rec["media_id"] == "MEDIA9" and rec["carousel"] is True
+
+
+def test_a_rejected_item_retries_that_item_only():
+    """The seam that matters: item seven failing must not rebuild items one to six."""
+    uploads = []
+
+    def handler(method, url, params):
+        if "uguu.se" in url:
+            uploads.append("uguu")
+            return _uguu("https://h.uguu.se/bad.jpg")
+        if "tmpfiles.org" in url:
+            uploads.append("tmpfiles")
+            return FakeResp({"data": {"url": "https://tmpfiles.org/z/ok.jpg"}})
+        if url.endswith("/123/media"):
+            # Meta refuses uguu only for the SECOND item.
+            if "uguu" in params.get("image_url", "") and uploads.count("uguu") == 2:
+                return FakeResp({"error": {"message": "media could not be fetched"}}, status=400)
+            return FakeResp({"id": f"C{len([u for u in uploads])}"})
+        if method == "GET" and url.rsplit("/", 1)[-1].startswith("C"):
+            return FakeResp({"status_code": "FINISHED"})
+        if url.endswith("/media_publish"):
+            return FakeResp({"id": "M"})
+        return FakeResp({"permalink": "p"})
+
+    http = FakeHTTP(handler)
+    _publisher(http).publish_carousel([b"a", b"b"], "cap", sleep=NEVER_SLEEP)
+
+    # Item 1 uploaded once. Item 2 tried uguu, was rejected, fell through to tmpfiles.
+    assert uploads == ["uguu", "uguu", "tmpfiles"]
+
+
+def test_carousel_fails_loudly_when_an_item_exhausts_every_host():
+    def handler(method, url, params):
+        if url.endswith("/123/media"):
+            return FakeResp({"error": {"message": "nope"}}, status=500)
+        if "uguu.se" in url:
+            return _uguu()
+        if "tmpfiles.org" in url:
+            return FakeResp({"data": {"url": "https://tmpfiles.org/z/a.jpg"}})
+        if "catbox" in url:
+            return FakeResp(text="https://files.catbox.moe/a.jpg")
+        return FakeResp(text="")
+
+    with pytest.raises(RuntimeError, match="could not publish via any host"):
+        _publisher(FakeHTTP(handler)).publish_carousel([b"a"], "cap", sleep=NEVER_SLEEP)
+
+
+def test_staged_containers_skip_all_uploading():
+    calls = []
+
+    def handler(method, url, params):
+        calls.append(url)
+        if url.endswith("/123/media"):
+            return FakeResp({"id": "PARENT"})
+        if method == "GET" and url.endswith("PARENT"):
+            return FakeResp({"status_code": "FINISHED"})
+        if url.endswith("/media_publish"):
+            assert params["creation_id"] == "PARENT"
+            return FakeResp({"id": "M7"})
+        return FakeResp({"permalink": "https://instagram.com/p/M7"})
+
+    staged = [{"container_id": "C1", "image_url": "u1", "host": "uguu"},
+              {"container_id": "C2", "image_url": "u2", "host": "uguu"}]
+    rec = _publisher(FakeHTTP(handler)).publish_carousel(
+        [], "cap", staged=staged, sleep=NEVER_SLEEP)
+
+    assert rec["media_id"] == "M7"
+    assert not any("uguu.se" in c or "tmpfiles" in c for c in calls)   # nothing re-uploaded
+
+
+def test_staged_still_usable_asks_meta_and_believes_the_answer():
+    statuses = {"C1": "FINISHED", "C2": "EXPIRED"}
+    http = FakeHTTP(lambda m, url, p: FakeResp({"status_code": statuses[url.rsplit("/", 1)[-1]]}))
+    pub = _publisher(http)
+    assert pub.staged_still_usable([{"container_id": "C1"}]) is True
+    assert pub.staged_still_usable([{"container_id": "C1"}, {"container_id": "C2"}]) is False
+
+
+def test_staged_still_usable_is_false_when_the_status_call_fails():
+    http = FakeHTTP(lambda *a: FakeResp(text="boom", status=500))
+    assert _publisher(http).staged_still_usable([{"container_id": "C1"}]) is False
+
+
+# --- the stage on disk -------------------------------------------------------
+
+def _stage(tmp_path):
+    return ContainerStage(tmp_path)
+
+
+ITEMS = [{"container_id": "C1", "image_url": "u", "host": "uguu", "file": "A.JPG"}]
+
+
+def test_stage_roundtrips(tmp_path):
+    s = _stage(tmp_path)
+    s.save("A.JPG", ["A.JPG"], ITEMS, now=NOW)
+    assert s.load("A.JPG", ["A.JPG"], now=NOW) == ITEMS
+
+
+def test_stage_is_refused_once_it_is_too_old_to_trust(tmp_path):
+    s = _stage(tmp_path)
+    s.save("A.JPG", ["A.JPG"], ITEMS, now=NOW)
+    fresh = NOW + timedelta(hours=publish.STAGE_SAFE_TTL_HOURS - 1)
+    stale = NOW + timedelta(hours=publish.STAGE_SAFE_TTL_HOURS)
+    assert s.load("A.JPG", ["A.JPG"], now=fresh) == ITEMS
+    assert s.load("A.JPG", ["A.JPG"], now=stale) is None
+
+
+def test_stage_safety_margin_sits_inside_metas_expiry():
+    assert publish.STAGE_SAFE_TTL_HOURS < publish.CONTAINER_TTL_HOURS
+
+
+def test_stage_is_refused_when_the_post_changed(tmp_path):
+    s = _stage(tmp_path)
+    s.save("A.JPG", ["A.JPG", "B.JPG"], ITEMS, now=NOW)
+    assert s.load("A.JPG", ["A.JPG", "C.JPG"], now=NOW) is None
+
+
+def test_stage_clear_and_missing_reads_are_quiet(tmp_path):
+    s = _stage(tmp_path)
+    assert s.load("NOPE.JPG", ["NOPE.JPG"], now=NOW) is None
+    s.save("A.JPG", ["A.JPG"], ITEMS, now=NOW)
+    s.clear("A.JPG")
+    assert s.load("A.JPG", ["A.JPG"], now=NOW) is None
+
+
+def test_stage_survives_a_corrupt_file(tmp_path):
+    s = _stage(tmp_path)
+    s.path.parent.mkdir(parents=True, exist_ok=True)
+    s.path.write_text("{not json")
+    assert s.load("A.JPG", ["A.JPG"], now=NOW) is None

@@ -10,14 +10,21 @@ from pathlib import Path
 
 from .config import load_env, photos_dir
 from .models import IGConfig, Verdict
+from .services.publish import CONTAINER_TTL_HOURS
 from .services import (
-    ImageService, InstagramPublisher, PostedLog, Queue, TokenStore, build_session,
-    capture_time, prep,
+    ContainerStage, ImageService, InstagramPublisher, PostedLog, Queue, TokenStore,
+    build_session, capture_time, prep,
 )
 
 DEFAULT_FOLDER = photos_dir()
 QUEUE_SCORE_MIN = 8.0
-DRIP_TIMEOUT_SECONDS = 600
+# The drip's ceiling has to clear the slowest honest run and still leave the
+# 20-minute retry slot free. A preflighted carousel publishes in seconds; one
+# that has to rebuild its containers can take ten minutes, so 15 is the budget.
+DRIP_TIMEOUT_SECONDS = 900
+# Preflight runs hours before the post and is in nobody's way, so it gets room.
+PREFLIGHT_TIMEOUT_SECONDS = 1800
+DEFAULT_PREFLIGHT_LEAD_HOURS = 3
 MIN_HOURS_BETWEEN_POSTS = 12
 RETRY_OFFSETS = ((0, 0), (0, 20), (0, 40), (1, 0), (2, 0))
 
@@ -84,11 +91,11 @@ def notify(title: str, message: str) -> None:
         pass
 
 
-def schedule_entries(hour: int) -> list[tuple[int, int]]:
+def schedule_entries(hour: int, offsets=None) -> list[tuple[int, int]]:
     """The scheduled slot plus retries, clamped to the same calendar day: the
     once-per-day gate is what makes a retry a no-op, so a slot that crossed
     midnight would read as a fresh day and post twice."""
-    return [(hour + dh, dm) for dh, dm in RETRY_OFFSETS if hour + dh <= 23]
+    return [(hour + dh, dm) for dh, dm in (offsets or RETRY_OFFSETS) if hour + dh <= 23]
 
 
 def render_schedule(hour: int) -> str:
@@ -101,17 +108,60 @@ def render_schedule(hour: int) -> str:
     return "\n".join(rows)
 
 
-def _publish(images: ImageService, winner_path: Path, caption: str, env_path: str) -> dict:
+def _publisher(env_path: str) -> InstagramPublisher:
+    """Refreshed credentials and a timeout-bounded session."""
     http = build_session()
     env = load_env(env_path)
     cfg = IGConfig.from_env(env)
     store = TokenStore()
     tok = store.refresh_if_stale(store.load(cfg.access_token), http)
-    cfg = IGConfig(cfg.user_id, tok.access_token)
+    return InstagramPublisher(IGConfig(cfg.user_id, tok.access_token), http,
+                              imgbb_key=env.get("IMGBB_API_KEY"))
 
+
+def _publish(images: ImageService, winner_path: Path, caption: str, env_path: str) -> dict:
+    pub = _publisher(env_path)
     image = images.for_instagram(winner_path)
     print(f"Staged {winner_path.name} ({len(image) // 1024} KB). Publishing…")
-    return InstagramPublisher(cfg, http, imgbb_key=env.get("IMGBB_API_KEY")).publish(image, caption)
+    return pub.publish(image, caption)
+
+
+def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,
+                   env_path: str) -> dict:
+    """Publish one queued post, single or carousel.
+
+    A carousel prefers containers built by an earlier `preflight` run. Meta
+    expires containers 24 hours after creation, so before trusting them we ask
+    Meta for each one's status rather than assuming the clock was kind; anything
+    not FINISHED or PUBLISHED means the stage is thrown away and rebuilt. If a
+    staged publish still fails, we rebuild once from scratch — a stale container
+    must cost a slower post, never a broken one."""
+    paths = [queue.dir / f for f in entry.files]
+    if not entry.is_carousel:
+        return _publish(images, paths[0], entry.post_caption, env_path)
+
+    pub = _publisher(env_path)
+    stage = ContainerStage(folder)
+    staged = stage.load(entry.file, entry.files)
+    if staged and not pub.staged_still_usable(staged):
+        print("Preflight containers are no longer usable — rebuilding.")
+        stage.clear(entry.file)
+        staged = None
+
+    print(f"Publishing carousel of {len(paths)} "
+          f"({'preflighted' if staged else 'building containers now'})…")
+    try:
+        record = pub.publish_carousel(
+            [] if staged else images.for_instagram_group(paths),
+            entry.post_caption, staged=staged)
+    except Exception:
+        if not staged:
+            raise
+        print("Staged carousel failed — rebuilding containers and retrying once.")
+        stage.clear(entry.file)
+        record = pub.publish_carousel(images.for_instagram_group(paths), entry.post_caption)
+    stage.clear(entry.file)
+    return record
 
 
 def cmd_prep(args) -> int:
@@ -213,13 +263,22 @@ def cmd_enqueue(args) -> int:
 
     queue = Queue(folder)
     added = queue.enqueue(eligible, already_posted=PostedLog(folder).winners())
-    print(f"Queued {len(added)} photo(s) into {queue.dir}:")
+    carousels = [e for e in added if e.is_carousel]
+    print(f"Queued {len(added)} post(s) into {queue.dir}:")
     for e in added:
-        dupe = "  (kept over near-dupes)" if e.near_dupe_of else ""
-        print(f"  {e.file}  [{e.score}]  shot {e.capture_date}  — {e.caption}{dupe}")
-    skipped = len(eligible) - len(added)
+        kind = f"  CAROUSEL x{len(e.files)}" if e.is_carousel else ""
+        print(f"  {e.file}  [{e.score}]  shot {e.capture_date}  — {e.caption}{kind}")
+        if e.is_carousel:
+            print(f"      with: {', '.join(e.files[1:])}")
+            print(f"      caption: {e.post_caption}")
+    missing = [e.file for e in carousels if not e.carousel_caption]
+    if missing:
+        print(f"  ({len(missing)} carousel(s) have no 'carousel_caption' and fall back to the "
+              f"cover's line: {', '.join(missing)}. Add one — see RUBRIC.md.)")
+    framed = sum(len(e.files) for e in added)
+    skipped = len(eligible) - framed
     if skipped:
-        print(f"  ({skipped} skipped: already queued/posted or a near-dupe of a queued frame)")
+        print(f"  ({skipped} skipped: already queued/posted, or a near-dupe of one)")
     if below:
         print(f"  ({len(below)} below {QUEUE_SCORE_MIN}, not queued)")
     return 0
@@ -239,13 +298,13 @@ def cmd_post_next(args) -> int:
         print("Queue empty — nothing to post today. Skipping.")
         return 0
 
-    winner_path = queue.dir / entry.file
-    if not winner_path.exists():
-        raise SystemExit(f"queued file missing from queue/: {winner_path}")
+    for name in entry.files:
+        if not (queue.dir / name).exists():
+            raise SystemExit(f"queued file missing from queue/: {queue.dir / name}")
 
     try:
         with watchdog(DRIP_TIMEOUT_SECONDS):
-            record = _publish(ImageService(), winner_path, entry.caption, args.env)
+            record = _publish_entry(ImageService(), queue, entry, folder, args.env)
     except Exception as exc:
         print(f"Drip FAILED for {entry.file}: {exc}", flush=True)
         notify("oneshot drip failed", f"{entry.file}: {exc}")
@@ -254,15 +313,61 @@ def cmd_post_next(args) -> int:
     record.update({
         "day": entry.capture_date,
         "winner": entry.file,
-        "caption": entry.caption,
+        "files": list(entry.files),
+        "caption": entry.post_caption,
         "posted_at": datetime.now(timezone.utc).isoformat(),
         "source": "drip",
     })
     PostedLog(folder).append(record)
-    queue.mark_posted(entry.file)
+    queue.mark_posted(entry)
     print(f"Posted {entry.file}. media_id={record['media_id']} (via {record.get('host', '?')})")
     if record.get("permalink"):
         print(record["permalink"])
+    return 0
+
+
+def cmd_preflight(args) -> int:
+    """Build the next carousel's item containers ahead of the drip window.
+
+    This is what keeps post time cheap: the render, the host upload, the container
+    creation and the polling all happen here, hours early, so the drip itself is
+    one parent container and one publish call. Safe to run repeatedly — a stage
+    that is still fresh is left alone."""
+    folder = Path(args.folder).expanduser()
+    queue = Queue(folder)
+    entry = queue.next_unposted(PostedLog(folder).winners())
+    if not entry:
+        print("Queue empty — nothing to prepare.")
+        return 0
+    if not entry.is_carousel:
+        print(f"Next post is a single ({entry.file}) — no preflight needed.")
+        return 0
+
+    stage = ContainerStage(folder)
+    if stage.load(entry.file, entry.files) and not args.force:
+        print(f"{entry.file}: containers already prepared and still fresh.")
+        return 0
+
+    paths = [queue.dir / f for f in entry.files]
+    for path in paths:
+        if not path.exists():
+            raise SystemExit(f"queued file missing from queue/: {path}")
+
+    try:
+        with watchdog(PREFLIGHT_TIMEOUT_SECONDS):
+            pub = _publisher(args.env)
+            images = ImageService().for_instagram_group(paths)
+            items = pub.prepare_items(images, entry.files)
+            for item in items:
+                print(f"  {item['file']}: container {item['container_id']} via {item['host']}")
+            stage.save(entry.file, entry.files, items)
+    except Exception as exc:
+        print(f"Preflight FAILED for {entry.file}: {exc}", flush=True)
+        notify("oneshot preflight failed", f"{entry.file}: {exc}")
+        return 1
+
+    print(f"Prepared {len(items)} container(s) for {entry.file}. "
+          f"They expire in {CONTAINER_TTL_HOURS}h; the drip rebuilds if they age out.")
     return 0
 
 
@@ -297,39 +402,59 @@ def cmd_init(args) -> int:
     return 0
 
 
-def cmd_setup_scheduler(args) -> int:
-    if sys.platform != "darwin":
-        raise SystemExit("setup-scheduler is macOS-only (launchd). "
-                         "On Linux, run `oneshot post-next` from cron instead.")
-    repo = _repo_root()
-    template = repo / "scripts" / "com.oneshot.drip.template.plist"
-    if not template.exists():
-        raise SystemExit(f"missing template: {template}")
+def preflight_hour(post_hour: int, lead: int = DEFAULT_PREFLIGHT_LEAD_HOURS) -> int:
+    """A few hours before the post, never crossing midnight backwards — an earlier
+    calendar day would put the containers past Meta's 24h expiry by post time."""
+    return max(0, post_hour - lead)
 
-    if not 0 <= args.hour <= 23:
-        raise SystemExit(f"--hour must be 0-23, got {args.hour}")
 
-    photos = str(Path(args.folder).expanduser())
-    text = (template.read_text()
-            .replace("__PYTHON__", sys.executable)
-            .replace("__REPO__", str(repo))
-            .replace("__PHOTOS_DIR__", photos)
-            .replace("__SCHEDULE__", render_schedule(args.hour))
-            .replace("__HOUR__", str(args.hour)))
-
-    dest = Path.home() / "Library" / "LaunchAgents" / "com.oneshot.drip.plist"
+def _install(dest: Path, text: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(text)
     print(f"Wrote {dest}")
-
     subprocess.run(["launchctl", "unload", str(dest)], check=False, capture_output=True)
     r = subprocess.run(["launchctl", "load", "-w", str(dest)], capture_output=True, text=True)
     if r.returncode != 0:
         raise SystemExit(f"launchctl load failed: {r.stderr.strip()}")
+
+
+def cmd_setup_scheduler(args) -> int:
+    if sys.platform != "darwin":
+        raise SystemExit("setup-scheduler is macOS-only (launchd). "
+                         "On Linux, run `oneshot preflight` then `oneshot post-next` "
+                         "from cron instead.")
+    repo = _repo_root()
+    if not 0 <= args.hour <= 23:
+        raise SystemExit(f"--hour must be 0-23, got {args.hour}")
+
+    photos = str(Path(args.folder).expanduser())
+    pre_hour = preflight_hour(args.hour)
+
+    def render(name: str) -> str:
+        template = repo / "scripts" / name
+        if not template.exists():
+            raise SystemExit(f"missing template: {template}")
+        return (template.read_text()
+                .replace("__PYTHON__", sys.executable)
+                .replace("__REPO__", str(repo))
+                .replace("__PHOTOS_DIR__", photos)
+                .replace("__SCHEDULE__", render_schedule(args.hour))
+                .replace("__PREFLIGHT_SCHEDULE__", render_schedule(pre_hour, ((0, 0),)))
+                .replace("__PREFLIGHT_HOUR__", str(pre_hour))
+                .replace("__HOUR__", str(args.hour)))
+
+    agents = Path.home() / "Library" / "LaunchAgents"
+    drip = agents / "com.oneshot.drip.plist"
+    pre = agents / "com.oneshot.preflight.plist"
+    _install(drip, render("com.oneshot.drip.template.plist"))
+    _install(pre, render("com.oneshot.preflight.template.plist"))
+
     slots = ", ".join(f"{h:02d}:{m:02d}" for h, m in schedule_entries(args.hour))
     print(f"Installed. Posts one queued photo daily at {args.hour}:00 (or next wake). "
           f"Retry slots: {slots}. Log: {photos}/.drip.log")
-    print(f"Turn it off with: launchctl unload {dest}")
+    print(f"Carousel containers are pre-built at {pre_hour:02d}:00 so the post itself stays "
+          f"inside its {DRIP_TIMEOUT_SECONDS // 60}-minute budget.")
+    print(f"Turn it off with: launchctl unload {drip} {pre}")
     return 0
 
 
@@ -373,6 +498,13 @@ def build_parser() -> argparse.ArgumentParser:
     folder_arg(p, "folder of JPEGs")
     p.add_argument("--verdict", help="path to verdict.json with a 'queue' list (default: <folder>/verdict.json)")
     p.set_defaults(func=cmd_enqueue)
+
+    p = sub.add_parser("preflight", help="pre-build the next carousel's containers "
+                                        "(run by the scheduler, hours before the post)")
+    folder_arg(p, "inbox folder the drip reads")
+    p.add_argument("--env", default=".env", help="env file with IG creds")
+    p.add_argument("--force", action="store_true", help="rebuild even if a fresh stage exists")
+    p.set_defaults(func=cmd_preflight)
 
     p = sub.add_parser("post-next", help="drip: post the oldest unposted queued photo (run by the scheduler)")
     folder_arg(p, "folder of JPEGs")

@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template. Do not install this file directly — run `oneshot setup-scheduler`,
+  which fills in the placeholders with this machine's paths and installs it.
+
+  Builds the next carousel's Instagram containers ahead of the post, so the drip
+  itself only has to create the parent container and publish. Does nothing when
+  the next queued post is a single photo.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.oneshot.preflight</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__PYTHON__</string>
+        <string>-m</string>
+        <string>oneshot.cli</string>
+        <string>preflight</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__REPO__</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>ONESHOT_PHOTOS_DIR</key>
+        <string>__PHOTOS_DIR__</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+
+    <!-- __PREFLIGHT_HOUR__:00, a few hours before the post. Meta expires
+         containers 24h after creation, so the lead time has to stay well inside
+         that window; the drip re-checks each container with Meta and rebuilds
+         anything that aged out. -->
+    <key>StartCalendarInterval</key>
+    <array>
+__PREFLIGHT_SCHEDULE__
+    </array>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>StandardOutPath</key>
+    <string>__PHOTOS_DIR__/.drip.log</string>
+    <key>StandardErrorPath</key>
+    <string>__PHOTOS_DIR__/.drip.log</string>
+</dict>
+</plist>

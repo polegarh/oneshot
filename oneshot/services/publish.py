@@ -13,6 +13,13 @@ GRAPH = "https://graph.instagram.com"
 API_VERSION = "v21.0"
 REFRESH_AFTER_DAYS = 30
 
+# Meta expires a media container 24h after it is created. We treat a staged
+# container as stale well before that, so a post that fires late in the window
+# still has room to rebuild rather than discovering the expiry at publish time.
+CONTAINER_TTL_HOURS = 24
+STAGE_SAFE_TTL_HOURS = 20
+USABLE_STATUS = ("FINISHED", "PUBLISHED")
+
 _USER_AGENT = "oneshot/0.1 (personal photo poster)"   # some hosts 403 the default UA
 
 CONNECT_TIMEOUT = 10
@@ -172,36 +179,109 @@ class InstagramPublisher:
         self.imgbb_key = imgbb_key
 
     def publish(self, image: bytes, caption: str, sleep=time.sleep) -> dict:
-        """Retry hosts until Meta actually accepts one. A host can return a URL
-        Meta then can't fetch, so each must upload AND create+finish a container
-        before we publish."""
+        """A single-image post. Unchanged behaviour: the first host Meta actually
+        accepts wins, and a host whose URL Meta cannot fetch falls through."""
+        item = self._container_for(image, caption=caption, sleep=sleep)
+        media_id = self._publish_container(item["container_id"])
+        return {
+            "media_id": media_id,
+            "permalink": self._permalink(media_id),
+            "image_url": item["image_url"],
+            "host": item["host"],
+        }
+
+    def publish_carousel(self, images: list[bytes], caption: str,
+                         staged: list[dict] | None = None, sleep=time.sleep) -> dict:
+        """A carousel post. Item containers are created first (or reused from a
+        preflight run), then one parent container lists them, then the parent is
+        published through the same call a single post uses."""
+        if not images and not staged:
+            raise ValueError("a carousel needs at least one image")
+        items = staged if staged else [
+            self._container_for(img, is_carousel_item=True, sleep=sleep) for img in images
+        ]
+        parent = self._create_container(
+            media_type="CAROUSEL",
+            children=",".join(i["container_id"] for i in items),
+            caption=caption,
+        )
+        self._wait_finished(parent, sleep=sleep)
+        media_id = self._publish_container(parent)
+        return {
+            "media_id": media_id,
+            "permalink": self._permalink(media_id),
+            "image_url": items[0]["image_url"],
+            "host": items[0]["host"],
+            "items": items,
+            "carousel": True,
+        }
+
+    def _container_for(self, image: bytes, caption: str | None = None,
+                       is_carousel_item: bool = False, filename: str = "oneshot.jpg",
+                       sleep=time.sleep) -> dict:
+        """Walk the host chain for ONE image and return its finished container.
+
+        This is the seam that keeps a carousel honest: a rejection on item seven
+        retries item seven, not the six containers already standing."""
         errors: list[str] = []
         for name, upload in host_chain(self.imgbb_key):
             try:
-                image_url = upload(image, self.http, "oneshot.jpg")
+                image_url = upload(image, self.http, filename)
                 if not image_url:
                     errors.append(f"{name}: empty upload")
                     continue
-                container = self._create_container(image_url, caption)
+                container = self._create_container(
+                    image_url=image_url, caption=caption, is_carousel_item=is_carousel_item)
                 self._wait_finished(container, sleep=sleep)
             except Exception as e:
                 errors.append(f"{name}: {str(e)[:140]}")
                 continue
-            media_id = self._publish_container(container)
-            return {
-                "media_id": media_id,
-                "permalink": self._permalink(media_id),
-                "image_url": image_url,
-                "host": name,
-            }
+            return {"container_id": container, "image_url": image_url, "host": name}
         raise RuntimeError("could not publish via any host — " + "; ".join(errors))
 
-    def _create_container(self, image_url: str, caption: str) -> str:
-        r = self.http.post(f"{GRAPH}/{API_VERSION}/{self.cfg.user_id}/media", params={
-            "image_url": image_url,
-            "caption": caption,
-            "access_token": self.cfg.access_token,
-        })
+    def prepare_items(self, images: list[bytes], filenames: list[str] | None = None,
+                      sleep=time.sleep) -> list[dict]:
+        """Finished item containers for a carousel, without publishing anything.
+        This is the whole of what `oneshot preflight` does over the wire."""
+        names = filenames or [f"oneshot-{n}.jpg" for n in range(len(images))]
+        return [dict(self._container_for(img, is_carousel_item=True, filename=name, sleep=sleep),
+                     file=name)
+                for name, img in zip(names, images)]
+
+    def container_status(self, container_id: str) -> str | None:
+        """Meta's own word on whether a container is still usable. EXPIRED is the
+        answer a staged container gives once it has aged out."""
+        try:
+            r = self.http.get(f"{GRAPH}/{API_VERSION}/{container_id}", params={
+                "fields": "status_code",
+                "access_token": self.cfg.access_token,
+            })
+            r.raise_for_status()
+            return r.json().get("status_code")
+        except Exception:
+            return None
+
+    def staged_still_usable(self, items: list[dict]) -> bool:
+        """Ask Meta before trusting a preflight's containers. An age check alone
+        guesses; this knows."""
+        return bool(items) and all(
+            self.container_status(i.get("container_id")) in USABLE_STATUS for i in items)
+
+    def _create_container(self, image_url: str | None = None, caption: str | None = None,
+                          is_carousel_item: bool = False, media_type: str | None = None,
+                          children: str | None = None) -> str:
+        params: dict[str, str] = {"access_token": self.cfg.access_token}
+        if image_url:
+            params["image_url"] = image_url
+        if caption is not None:
+            params["caption"] = caption
+        if is_carousel_item:
+            params["is_carousel_item"] = "true"
+        if media_type:
+            params["media_type"] = media_type
+        if children:
+            params["children"] = children
+        r = self.http.post(f"{GRAPH}/{API_VERSION}/{self.cfg.user_id}/media", params=params)
         _ok(r, "create container")
         return r.json()["id"]
 
@@ -239,3 +319,66 @@ class InstagramPublisher:
             return r.json().get("permalink")
         except Exception:
             return None
+
+
+class ContainerStage:
+    """Item containers built ahead of the drip window and remembered on disk.
+
+    The point is that post time does no uploading: the expensive part (render,
+    host upload, container creation, polling to FINISHED) happens hours earlier,
+    so the watchdog that bounds the drip never sees it. The cost is that partial
+    state now outlives the run, and Meta expires containers after 24h — so every
+    read is checked for staleness before it is trusted."""
+
+    def __init__(self, folder: Path):
+        self.path = Path(folder) / "queue" / ".containers.json"
+
+    def _all(self) -> dict:
+        if not self.path.exists():
+            return {}
+        try:
+            return json.loads(self.path.read_text())
+        except (json.JSONDecodeError, OSError):
+            return {}
+
+    def _write(self, data: dict) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(data, indent=2))
+
+    def save(self, cover: str, files: list[str], items: list[dict],
+             now: datetime | None = None) -> None:
+        data = self._all()
+        data[cover] = {
+            "created_at": (now or datetime.now(timezone.utc)).isoformat(),
+            "files": list(files),
+            "items": list(items),
+        }
+        self._write(data)
+
+    def clear(self, cover: str) -> None:
+        data = self._all()
+        if data.pop(cover, None) is not None:
+            self._write(data)
+
+    def load(self, cover: str, files: list[str], now: datetime | None = None,
+             ttl_hours: float = STAGE_SAFE_TTL_HOURS) -> list[dict] | None:
+        """Staged containers for this post, or None if there is nothing to trust.
+
+        Rejects a stage that is too old to rely on, and one built for a different
+        set of frames — an edited queue entry must not publish yesterday's photos."""
+        rec = self._all().get(cover)
+        if not rec:
+            return None
+        if list(rec.get("files") or []) != list(files):
+            return None
+        try:
+            created = datetime.fromisoformat(rec["created_at"])
+        except (KeyError, ValueError):
+            return None
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        age_h = ((now or datetime.now(timezone.utc)) - created).total_seconds() / 3600
+        if age_h >= ttl_hours:
+            return None
+        items = rec.get("items") or []
+        return items if all(i.get("container_id") for i in items) else None

@@ -84,9 +84,41 @@ softness reads as alive, not a defect.
 The account posts one photo/day automatically. On the day you dump photos you rate
 everything and fill the **`queue`** array with every frame scoring **≥ 8.0**, each
 with **its own caption in your voice**. Captions are written HERE (the scheduler
-can't write them). Kill near-dupes so the same moment never posts twice. Then
-`oneshot enqueue` moves them into the queue; the scheduler drips the oldest one
-each day.
+can't write them). Then `oneshot enqueue` moves them into the queue; the scheduler
+drips the oldest one each day.
+
+Frames of the same moment do **not** get killed any more — they get posted
+together. Flag them `near_dupe_of:<best file>` exactly as before; enqueue now
+gathers each flagged cluster into one **carousel** post (best frame first, up to
+10 frames) instead of throwing the rest away. One frame in a cluster is still a
+plain single post, unchanged.
+
+## Carousel captions — the ringmaster voice
+
+A cluster needs one caption for the whole post, and it is written in a different
+voice from the single-photo captions. Put it on the cluster's best frame as
+**`carousel_caption`**.
+
+You are the ringmaster of the orchestra, teasing the crowd about what is coming.
+Playful, silly, funny. A short paragraph — two or three sentences.
+
+- **Tease the sequence, do not narrate it.** Set up what the viewer is about to
+  swipe through. Never list or describe the individual frames; they can see them.
+- Build a little anticipation, then get out of the way.
+- Silly is the point. A single-photo caption can be quiet and serious. This one
+  should not be.
+- One paragraph. Instagram collapses line breaks anyway, and anything past 2200
+  characters is cut off.
+
+Good: *"Four attempts at the same pigeon. The pigeon won three of them. Swipe
+responsibly."*
+
+Bad: *"A series of photos of a pigeon on a railing, taken in the afternoon light."*
+That is a caption describing frames, not a ringmaster selling a show.
+
+If a cluster has no `carousel_caption`, the post falls back to the cover frame's
+own caption and `oneshot enqueue` prints a warning. It will not fail — it will
+just be less fun than it should be.
 
 ## Output — write this exact JSON to `verdict.json`
 
@@ -99,11 +131,16 @@ each day.
   "caption": "the caption text",
   "reasoning": "one sentence on why the winner beat the runner-up",
   "queue": [
-    {"file": "DSCF0453.JPG", "score": 8.4, "caption": "its own caption"}
+    {"file": "DSCF0453.JPG", "score": 8.4, "caption": "its own caption",
+     "carousel_caption": "ringmaster paragraph, only on the best frame of a cluster"},
+    {"file": "DSCF0454.JPG", "score": 8.1, "caption": "its own caption",
+     "near_dupe_of": "DSCF0453.JPG"}
   ]
 }
 ```
 
 - `file` is the JPEG filename (matches the original, not the thumb path).
+- `near_dupe_of` (or a `near_dupe_of:<file>` entry in `flags`) groups frames into
+  one carousel post. `carousel_caption` goes on the cluster's best frame only.
 - JSON only, no markdown fences, no preamble.
 - **Iterate on this file whenever a pick disagrees with you. That's the whole game.**

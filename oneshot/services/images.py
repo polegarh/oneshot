@@ -137,22 +137,67 @@ class ImageService:
         canvas = self._matte(img, self.border_frac if border else 0.0)
         return _encode_jpeg(canvas, self.quality, max_bytes=IG_MAX_BYTES, subsampling=0)
 
+    def for_instagram_group(self, paths: list[Path], border: bool = True) -> list[bytes]:
+        """Every frame in a carousel rendered onto one shared canvas shape.
+
+        Instagram crops every item in a carousel to the aspect ratio of the FIRST
+        one, so items rendered at their own aspect lose the white border from the
+        second frame on. Giving every item the cover's aspect makes that crop a
+        no-op: nothing is cut, and the hairline stays even on all of them. Frames
+        that do not match the cover's shape are centred on the white matte rather
+        than cropped, because cropping to fit would throw away the photographer's
+        framing to satisfy a layout rule."""
+        if not paths:
+            return []
+        loaded = [_to_srgb(ImageOps.exif_transpose(Image.open(p))) for p in paths]
+        frac = self.border_frac if border else 0.0
+        box = self._canvas_box(loaded[0], frac)
+        return [
+            _encode_jpeg(self._matte(img, frac, canvas_box=box),
+                         self.quality, max_bytes=IG_MAX_BYTES, subsampling=0)
+            for img in loaded
+        ]
+
+    def _canvas_box(self, img: Image.Image, border_frac: float) -> tuple[int, int]:
+        """The canvas this photo would get as a single post. Taking the shared
+        carousel canvas from the cover's own box — rather than recomputing one
+        from its aspect ratio — keeps the cover pixel-identical to how it would
+        have posted alone, and inherits the aspect clamp that already guarantees
+        the shape is one Instagram accepts."""
+        img = _crop_to_ig_aspect(img)
+        w, h = img.size
+        margin = round(self.target_width * border_frac)
+        inner = self.target_width - 2 * margin
+        scale = min(inner / max(w, h), 1.0)
+        return (max(1, round(w * scale)) + 2 * margin, max(1, round(h * scale)) + 2 * margin)
+
     def _matte(self, img: Image.Image, border_frac: float, bg=(255, 255, 255),
-               sharpen: bool = True) -> Image.Image:
+               sharpen: bool = True, canvas_box: tuple[int, int] | None = None) -> Image.Image:
         """A thin, even white frame on all four sides. Photos outside Instagram's
         aspect window are first cropped to the nearest allowed ratio, so the border
-        stays perfectly uniform everywhere."""
+        stays perfectly uniform everywhere.
+
+        With canvas_box the canvas is fixed to that exact size instead of hugging
+        the photo, and the photo is centred inside it. That is what lets a carousel
+        share one shape; single posts pass None and are untouched."""
         img = _crop_to_ig_aspect(img)
         w, h = img.size
         margin = round(self.target_width * border_frac)
         inner = self.target_width - 2 * margin
 
-        scale = min(inner / max(w, h), 1.0)
-        nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+        if canvas_box is None:
+            scale = min(inner / max(w, h), 1.0)
+            nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+            box = (nw + 2 * margin, nh + 2 * margin)
+        else:
+            box = canvas_box
+            scale = min((box[0] - 2 * margin) / w, (box[1] - 2 * margin) / h, 1.0)
+            nw, nh = max(1, round(w * scale)), max(1, round(h * scale))
+
         photo = img.resize((nw, nh), Image.LANCZOS)
         if sharpen:
             photo = photo.filter(ImageFilter.UnsharpMask(radius=1.0, percent=60, threshold=2))
 
-        canvas = Image.new("RGB", (nw + 2 * margin, nh + 2 * margin), bg)
-        canvas.paste(photo, (margin, margin))
+        canvas = Image.new("RGB", box, bg)
+        canvas.paste(photo, ((box[0] - nw) // 2, (box[1] - nh) // 2))
         return canvas

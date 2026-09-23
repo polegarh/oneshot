@@ -5,7 +5,7 @@ import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..models import QueueEntry
+from ..models import MAX_CAROUSEL_ITEMS, QueueEntry
 from .images import capture_time
 
 
@@ -57,55 +57,95 @@ class Queue:
 
     def enqueue(self, items, *, already_posted=frozenset(),
                 now: datetime | None = None) -> list[QueueEntry]:
-        """Copy approved frames into queue/ with their captions. Skips anything
-        already queued or posted, and near-dupes whose keeper is already
-        represented (highest score wins the cluster)."""
+        """Copy approved frames into queue/ with their captions, grouping related
+        frames into one post.
+
+        Related means near_dupe_of — the similarity signal the ranker already
+        emits. Reusing it is deliberate: a second, separate notion of "related"
+        could disagree with the first, and then the queue and the ranker would be
+        describing different pictures. What changed is what we do with a cluster:
+        it used to be thinned down to its best frame, and now it is carried whole
+        and published as a carousel. A cluster of one is a single post, byte for
+        byte as before."""
         self.dir.mkdir(parents=True, exist_ok=True)
         now = now or datetime.now(timezone.utc)
 
         entries = self.load()
-        represented = {e.file for e in entries} | set(already_posted)
+        represented = {f for e in entries for f in e.files} | set(already_posted)
         added: list[QueueEntry] = []
-        for item in sorted(items, key=lambda i: -(i.get("score") or 0)):
-            fname = item["file"]
-            target = _dupe_target(item)
-            if fname in represented or (target and target in represented):
-                continue
-            src = self.folder / fname
-            if not src.exists():
-                raise SystemExit(f"cannot queue missing file: {src}")
-            shutil.copy2(src, self.dir / fname)
+        for members in self._clusters(items, represented, set(already_posted)):
+            members = sorted(members, key=lambda i: (-(i.get("score") or 0), i["file"]))
+            members = members[:MAX_CAROUSEL_ITEMS]     # Instagram publishes at most 10
+            cover = members[0]
+            for item in members:
+                src = self.folder / item["file"]
+                if not src.exists():
+                    raise SystemExit(f"cannot queue missing file: {src}")
+            for item in members:
+                shutil.copy2(self.folder / item["file"], self.dir / item["file"])
             entry = QueueEntry(
-                file=fname,
-                caption=item["caption"],
-                capture_date=_capture_day(src),
-                score=item.get("score"),
+                file=cover["file"],
+                caption=cover["caption"],
+                capture_date=_capture_day(self.folder / cover["file"]),
+                score=cover.get("score"),
                 enqueued_at=now.isoformat(),
-                near_dupe_of=target,
+                near_dupe_of=_dupe_target(cover),
+                files=[i["file"] for i in members],
+                carousel_caption=next(
+                    (i["carousel_caption"] for i in members if i.get("carousel_caption")), None),
             )
             entries.append(entry)
-            represented.add(fname)
+            represented.update(entry.files)
             added.append(entry)
 
         self._write(entries)
         return added
 
+    @staticmethod
+    def _clusters(items, represented: set[str], already_posted: set[str]) -> list[list[dict]]:
+        """Walk near_dupe_of links into clusters, highest score first so the best
+        frame of a cluster is the one the rest attach to."""
+        ordered = sorted(items, key=lambda i: (-(i.get("score") or 0), i["file"]))
+        present = {i["file"] for i in ordered}
+        groups: dict[str, list[dict]] = {}
+        head_of: dict[str, str] = {}
+        for item in ordered:
+            fname = item["file"]
+            if fname in represented:
+                continue
+            target = _dupe_target(item)
+            if target and (target in already_posted or target in represented):
+                continue          # the keeper is already up or already queued
+            head = None
+            if target:
+                head = head_of.get(target) or (target if target in present else None)
+            if head is None:
+                head = fname
+            groups.setdefault(head, []).append(item)
+            head_of[fname] = head
+        return list(groups.values())
+
     def next_unposted(self, posted_files: set[str]) -> QueueEntry | None:
-        """Oldest-by-capture queued frame not yet posted. posted_files is a safety
-        net; posting already moves frames out of the queue via mark_posted."""
-        pending = [e for e in self.load() if e.file not in posted_files]
+        """Oldest-by-capture queued post not yet published. posted_files is a safety
+        net; posting already moves frames out of the queue via mark_posted. A post
+        counts as done if any of its frames has been published, so a half-recorded
+        carousel is never partly reposted."""
+        pending = [e for e in self.load() if not (set(e.files) & posted_files)]
         if not pending:
             return None
         return min(pending, key=lambda e: (e.capture_date or "", e.file))
 
-    def mark_posted(self, file: str) -> None:
-        """Drop a posted frame from the manifest and move it queue/ -> posted/, so a
-        lost posted-log can't cause a re-post."""
-        self._write([e for e in self.load() if e.file != file])
-        src = self.dir / file
-        if src.exists():
-            self.posted_dir.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(self.posted_dir / file))
+    def mark_posted(self, posted: "QueueEntry | str") -> None:
+        """Drop a posted entry from the manifest and move every frame in it
+        queue/ -> posted/, so a lost posted-log can't cause a re-post."""
+        cover = posted if isinstance(posted, str) else posted.file
+        files = [cover] if isinstance(posted, str) else list(posted.files)
+        self._write([e for e in self.load() if e.file != cover])
+        self.posted_dir.mkdir(parents=True, exist_ok=True)
+        for name in files:
+            src = self.dir / name
+            if src.exists():
+                shutil.move(str(src), str(self.posted_dir / name))
 
 
 class PostedLog:
@@ -125,7 +165,13 @@ class PostedLog:
         self.path.write_text(json.dumps(log, indent=2))
 
     def winners(self) -> set[str]:
-        return {r.get("winner") for r in self.load()}
+        """Every frame ever published, not just each post's cover — otherwise a
+        frame that rode along in a carousel could be queued again on its own."""
+        names: set[str] = set()
+        for r in self.load():
+            names.add(r.get("winner"))
+            names.update(r.get("files") or [])
+        return names
 
     def posted_for_day(self, day: str) -> dict | None:
         return next((r for r in self.load() if r.get("day") == day), None)

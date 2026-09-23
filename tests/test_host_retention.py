@@ -160,9 +160,12 @@ def test_the_three_that_must_still_get_through(boom):
         publish.delete_upload(DeleteHandle("0x0.st", "T", url="u"), RecordingHTTP(explode))
 
 
-def test_an_unknown_host_is_reported_not_guessed():
-    assert publish.delete_upload(DeleteHandle("somewhere-new"), RecordingHTTP(None)) is False
-    assert publish.delete_upload(None, RecordingHTTP(None)) is False
+def test_a_host_with_no_delete_api_is_not_a_failure():
+    """None, not False. uguu, tmpfiles and imgbb expire within hours on their
+    own, so warning that their uploads "could NOT be deleted" would be noise
+    about the hosts that are already fine."""
+    assert publish.delete_upload(DeleteHandle("somewhere-new"), RecordingHTTP(None)) is None
+    assert publish.delete_upload(None, RecordingHTTP(None)) is None
 
 
 # --------------------------------------------------------------------------
@@ -213,14 +216,24 @@ def test_the_publisher_owes_a_takedown_from_the_moment_it_uploads():
     )
 
 
+def test_a_delete_that_fails_is_reported_not_counted_as_nothing_to_do():
+    """0 deleted used to mean both "nothing was owed" and "every delete failed".
+    The second is the only case where an image is still up and nobody knows, and
+    it looked exactly like the quiet good one."""
+    pub = _publisher(RecordingHTTP(lambda url, data: Resp(text="ok", status=500)))
+    pub.uploads = [DeleteHandle("0x0.st", "T", url="u1"),
+                   DeleteHandle("catbox", "UH", file="f")]
+    assert pub.release() == (0, 2)
+
+
 def test_release_empties_what_is_owed_and_reports_how_many():
     pub = _publisher(RecordingHTTP(lambda url, data: Resp(text="ok")))
     pub.uploads = [DeleteHandle("0x0.st", "T", url="u1"),
                    DeleteHandle("catbox", "UH", file="f"),
                    DeleteHandle("uguu")]                   # nothing to delete
-    assert pub.release() == 2
+    assert pub.release() == (2, 0)
     assert pub.uploads == []
-    assert pub.release() == 0, "a second release must not double-delete"
+    assert pub.release() == (0, 0), "a second release must not double-delete"
 
 
 def test_adopt_and_disown_move_the_obligation():
@@ -456,9 +469,12 @@ def test_destroying_a_stage_record_requires_naming_who_inherits_it():
 
 
 class _Discard:
-    """An adopter for a test that is not asserting on what gets adopted."""
+    """A stage counterparty for a test that is not asserting on ownership."""
 
     def adopt(self, items):
+        return None
+
+    def disown(self, items):
         return None
 
 

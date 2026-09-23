@@ -150,9 +150,12 @@ def publish_attempt(env_path: str):
         # remember is a cleanup that the next exit forgets. release() cannot
         # raise, so it cannot change which of those three happened.
         try:
-            freed = pub.release()
+            freed, stuck = pub.release()
             if freed:
                 print(f"  (deleted {freed} public upload(s))", flush=True)
+            if stuck:
+                print(f"  (WARNING: {stuck} public upload(s) could NOT be deleted "
+                      f"and are still up)", flush=True)
         except BaseException:
             pass    # including the watchdog: see release()
 
@@ -484,8 +487,7 @@ def cmd_preflight(args) -> int:
                 print(f"  {item['file']}: container {item['container_id']} via {item['host']}")
             # --force over a live stage displaces containers whose uploads are
             # still up; save hands them back so this run takes them down.
-            stage.save(entry.file, entry.files, items, pub)
-            pub.disown(items)    # on disk now; the run that posts them deletes them
+            stage.save(entry.file, entry.files, items, pub)   # save() disowns on success
     except Exception as exc:
         print(f"Preflight FAILED for {entry.file}: {exc}", flush=True)
         notify("oneshot preflight failed", f"{entry.file}: {exc}")

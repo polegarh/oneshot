@@ -326,8 +326,14 @@ def _public_item(item: dict) -> dict:
     return {k: v for k, v in (item or {}).items() if k != "delete"}
 
 
-def delete_upload(handle: dict, http) -> bool:
-    """Take one uploaded image back down. True if the host said it is gone.
+def delete_upload(handle: dict, http) -> bool | None:
+    """Take one uploaded image back down.
+
+    Three outcomes, not two. True: the host says it is gone. False: we asked and
+    it did not work, which is the only case where an image is still up and nobody
+    knows. None: this host has no delete API and does not need one — uguu,
+    tmpfiles and imgbb expire within hours by themselves. Collapsing None into
+    False would warn about the hosts that are already fine.
 
     Never raises. This runs after the outcome of a post has already been decided,
     and an exception escaping here would either replace that outcome with a
@@ -335,7 +341,7 @@ def delete_upload(handle: dict, http) -> bool:
     try:
         deleter = DELETERS.get((handle or {}).get("host"))
         if not deleter:
-            return False
+            return None
         deleter(handle, http)
         return True
     except Exception:
@@ -448,7 +454,7 @@ class InstagramPublisher:
             if handle in self.uploads:
                 self.uploads.remove(handle)
 
-    def release(self) -> int:
+    def release(self) -> tuple[int, int]:
         """Delete every public upload this attempt is still holding.
 
         Called once, by the boundary, after the outcome is decided — never in the
@@ -456,7 +462,12 @@ class InstagramPublisher:
         post needs. Best effort by design: an image left behind is a privacy
         problem, an exception here would be a correctness one."""
         pending, self.uploads = self.uploads, []
-        return sum(1 for h in pending if delete_upload(h, self.http))
+        # Failures are counted and returned, not swallowed into the success
+        # number. A host refusing every delete produced 0, and 0 was also what
+        # "there was nothing to delete" produced — so the one case where an image
+        # is still up and nobody knows looked exactly like the quiet good one.
+        done = [delete_upload(h, self.http) for h in pending]
+        return sum(1 for d in done if d is True), sum(1 for d in done if d is False)
 
     def publish(self, image: bytes, caption: str, sleep=time.sleep) -> dict:
         """A single-image post. Unchanged behaviour: the first host Meta actually
@@ -698,6 +709,11 @@ class ContainerStage:
             "items": self._stored(items),
         }
         self._write(data)
+        # The transfer happens HERE, after the write and only if it succeeded,
+        # because "the stage owns them now" is only true once the stage has them.
+        # It was a disown() on the line after the call, which is the same kind of
+        # claim as the two blockers: correct while nothing comes between.
+        into.disown(items)
         return displaced
 
     def clear(self, cover: str, into) -> list[dict]:

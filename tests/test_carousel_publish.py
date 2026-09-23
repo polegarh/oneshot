@@ -145,6 +145,10 @@ class _Sink:
     def adopt(self, items):
         self.taken += [i["delete"] for i in items or [] if i.get("delete")]
 
+    def disown(self, items):
+        self.taken = [h for h in self.taken
+                      if h not in [i.get("delete") for i in items or []]]
+
 
 _SINK = _Sink()
 

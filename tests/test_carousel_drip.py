@@ -441,24 +441,39 @@ def test_no_command_that_can_publish_leaves_the_post_repeatable(tmp_path, monkey
     assert PostedLog(tmp_path).load()[-1]["media_id"] is None
 
 
-def test_a_publisher_can_only_be_obtained_inside_the_boundary():
-    """The claim the whole design rests on: nothing that can publish runs outside
-    publish_attempt. Enforced by there being exactly one construction site rather
-    than by every call site remembering — a new command that publishes has to go
-    through the context manager to get a publisher at all."""
+def _calls_of(module, name):
+    """Every function in `module` that calls `name`."""
     import ast
     import inspect
-
-    tree = ast.parse(inspect.getsource(cli))
-    callers = []
+    tree = ast.parse(inspect.getsource(module))
+    out = []
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         for call in ast.walk(node):
-            if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "_publisher":
-                callers.append(node.name)
+            f = call.func if isinstance(call, ast.Call) else None
+            if getattr(f, "id", None) == name or getattr(f, "attr", None) == name:
+                out.append(node.name)
+    return out
 
-    assert callers == ["publish_attempt"], (
-        f"_publisher is constructed outside the boundary in {set(callers) - {'publish_attempt'}}; "
-        "that code can publish without its outcome being classified"
+
+def test_a_publisher_can_only_be_obtained_inside_the_boundary():
+    """The claim the whole design rests on: nothing that can publish runs outside
+    publish_attempt. Only publish and publish_carousel can publish, both are
+    methods on a publisher, and a publisher has exactly one construction site
+    reached from exactly one place — so code that cannot obtain a publisher
+    cannot publish."""
+    assert _calls_of(cli, "_publisher") == ["publish_attempt"], (
+        "_publisher is reachable outside the boundary; that code could publish "
+        "without its outcome being classified"
     )
+
+
+def test_a_publisher_is_constructed_in_exactly_one_place():
+    """The other link in the chain. A second construction site would let a caller
+    skip _publisher entirely, which is the residual gap this closes."""
+    import oneshot.services.publish as pubsrc
+    built_in_cli = _calls_of(cli, "InstagramPublisher")
+    built_in_lib = _calls_of(pubsrc, "InstagramPublisher")
+    assert built_in_cli == ["_publisher"], f"extra construction sites in cli: {built_in_cli}"
+    assert built_in_lib == [], f"the publisher builds itself somewhere: {built_in_lib}"

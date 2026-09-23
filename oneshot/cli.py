@@ -132,6 +132,7 @@ def publish_attempt(env_path: str):
     log line, the watchdog. Deciding here, from the flag, is what stops a fourth
     path existing: code added inside the block is covered without knowing it."""
     pub = _publisher(env_path)
+    pub.publish_attempted = False    # the one place the latch is reset
     try:
         yield pub
     except PublishAttempted:

@@ -184,12 +184,15 @@ class InstagramPublisher:
         self.cfg = cfg
         self.http = http
         self.imgbb_key = imgbb_key
-        self.publish_attempted = False   # True once media_publish has been sent
+        # A latch, not a per-call flag: it goes False -> True and stays True for
+        # the life of one publishing attempt. Resetting it per call would mean a
+        # second call on the same publisher could clear the record that the FIRST
+        # one already put a post on the account. Only publish_attempt resets it.
+        self.publish_attempted = False
 
     def publish(self, image: bytes, caption: str, sleep=time.sleep) -> dict:
         """A single-image post. Unchanged behaviour: the first host Meta actually
         accepts wins, and a host whose URL Meta cannot fetch falls through."""
-        self.publish_attempted = False
         item = self._container_for(image, caption=caption, sleep=sleep)
         media_id = self._publish_container(item["container_id"])
         return {
@@ -204,7 +207,6 @@ class InstagramPublisher:
         """A carousel post. Item containers are created first (or reused from a
         preflight run), then one parent container lists them, then the parent is
         published through the same call a single post uses."""
-        self.publish_attempted = False
         if not images and not staged:
             raise ValueError("a carousel needs at least one image")
         items = staged if staged else [

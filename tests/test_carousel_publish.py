@@ -229,3 +229,44 @@ def test_a_spent_container_is_never_trusted():
     assert "PUBLISHED" not in publish.USABLE_STATUS
     http = FakeHTTP(lambda m, url, p: FakeResp({"status_code": "PUBLISHED"}))
     assert _publisher(http).staged_still_usable([{"container_id": "C1"}]) is False
+
+
+def test_publish_attempted_is_a_latch_not_a_per_call_flag():
+    """Post one goes live, then a second call on the same publisher fails before
+    media_publish. If the flag reset per call it would now read False, the failure
+    would be classified as a plain error, and the post already on the account
+    would be invisible to the caller."""
+    calls = {"n": 0}
+
+    def handler(method, url, params):
+        if "uguu.se" in url:
+            return _uguu()
+        if url.endswith("/123/media"):
+            calls["n"] += 1
+            if calls["n"] > 2:                      # the second attempt's container
+                return FakeResp({"error": {"message": "nope"}}, status=500)
+            return FakeResp({"id": f"C{calls['n']}"})
+        if method == "GET":
+            return FakeResp({"status_code": "FINISHED"})
+        if url.endswith("/media_publish"):
+            return FakeResp({"id": "M1"})
+        return FakeResp({"permalink": "p"})
+
+    pub = _publisher(FakeHTTP(handler))
+    pub.publish_carousel([b"a"], "first", sleep=NEVER_SLEEP)
+    assert pub.publish_attempted is True
+
+    with pytest.raises(RuntimeError):
+        pub.publish_carousel([b"b"], "second", sleep=NEVER_SLEEP)
+    assert pub.publish_attempted is True, (
+        "the flag must latch: a later failure cannot un-say that a post went out"
+    )
+
+
+def test_only_the_boundary_resets_the_latch():
+    """Nothing inside the publisher may clear it — that is what made it a per-call
+    flag. Exactly one assignment of False should exist, and not in this module."""
+    import inspect
+    src = inspect.getsource(publish.InstagramPublisher)
+    assert src.count("publish_attempted = False") == 1, \
+        "only __init__ may initialise the latch; no method may reset it"

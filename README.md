@@ -114,6 +114,13 @@ The token auto-refreshes past 30 days and caches in `~/.oneshot/ig_token.json`.
   **carousel** post (best frame first, up to 10) with one caption in the
   ringmaster voice — see RUBRIC.md. A cluster of one is an ordinary single post,
   unchanged.
+- **A carousel shares one canvas.** Instagram crops every item in a carousel to
+  the first item's shape, so mixing a horizontal and a vertical frame would cut
+  the border off one of them. Instead every frame is scaled to the same area, the
+  canvas is sized to hold them all, and the leftover space is matte — same border
+  depth on all four sides, nothing cropped, no frame deciding the shape for the
+  others. A carousel that is all one shape looks exactly like the single posts it
+  replaces.
 - **Carousels are prepared in advance.** `oneshot preflight` renders, uploads and
   creates every item's Instagram container hours before the post, so `post-next`
   only has to create the parent container and publish. `setup-scheduler` installs

@@ -127,15 +127,16 @@ def _publish(images: ImageService, winner_path: Path, caption: str, env_path: st
 
 
 def _announce_shape(images: ImageService, queue: Queue, entry) -> None:
-    """Say which frame set the carousel's shape, and therefore every frame's.
+    """Report the shape of the post and how much of it is matte.
 
-    The cover is whichever frame the ranker scored highest, so the ranker's score
-    now decides the shape of the whole post — a coupling between two systems that
-    used to be independent. Someone wondering why a post came out wide should find
-    the answer in the log, not by reverse-engineering the ranker."""
-    w, h = images.group_canvas(queue.dir / entry.file)
-    print(f"Cover {entry.file} (score {entry.score}) sets the carousel canvas to "
-          f"{w}x{h}px; all {len(entry.files)} frames are rendered to that shape.")
+    No single frame decides this: the canvas is sized to hold every frame at equal
+    area, so a landscape and a portrait item get the same presence and neither is
+    cropped. Someone wondering why a post came out square should find the answer
+    here rather than reverse-engineering the renderer."""
+    w, h = images.group_canvas([queue.dir / f for f in entry.files])
+    shape = "square" if w == h else ("landscape" if w > h else "portrait")
+    print(f"Carousel canvas {w}x{h}px ({shape}), shared by all {len(entry.files)} frames; "
+          f"none is cropped, the rest is matte.")
 
 
 def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,

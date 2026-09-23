@@ -157,21 +157,19 @@ def test_drip_budget_clears_a_rebuild_but_stays_inside_the_retry_slot():
     assert cli.DRIP_TIMEOUT_SECONDS >= 660        # 10 items x 60s polling, plus the parent
 
 
-def test_the_log_says_which_frame_set_the_shape(tmp_path, carousel, capsys):
-    """The cover is the highest-scoring frame, so the ranker's score decides the
-    shape of the whole post. That coupling has to be visible at runtime."""
+def test_the_log_reports_the_shared_canvas(tmp_path, carousel, capsys):
+    """The shape of the post has to be visible at runtime without re-rendering it."""
     cli.main(["post-next", str(tmp_path), "--force"])
     out = capsys.readouterr().out
-    assert "Cover A.JPG" in out and "score 9" in out
-    assert "sets the carousel canvas" in out and "2 frames" in out
+    assert "Carousel canvas" in out and "2 frames" in out and "none is cropped" in out
 
 
 def test_group_canvas_matches_what_the_group_render_produces(tmp_path):
     import io
 
     from PIL import Image
-    cover = make_jpeg(tmp_path / "C.JPG", size=(4000, 3000))
-    other = make_jpeg(tmp_path / "D.JPG", size=(3000, 4000))
+    land = make_jpeg(tmp_path / "C.JPG", size=(4000, 3000))
+    port = make_jpeg(tmp_path / "D.JPG", size=(3000, 4000))
     svc = ImageService()
-    rendered = svc.for_instagram_group([cover, other])
-    assert svc.group_canvas(cover) == Image.open(io.BytesIO(rendered[0])).size
+    rendered = svc.for_instagram_group([land, port])
+    assert svc.group_canvas([land, port]) == Image.open(io.BytesIO(rendered[0])).size

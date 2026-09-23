@@ -138,33 +138,66 @@ class ImageService:
         return _encode_jpeg(canvas, self.quality, max_bytes=IG_MAX_BYTES, subsampling=0)
 
     def for_instagram_group(self, paths: list[Path], border: bool = True) -> list[bytes]:
-        """Every frame in a carousel rendered onto one shared canvas shape.
+        """Every frame in a carousel rendered onto one shared canvas.
 
         Instagram crops every item in a carousel to the aspect ratio of the FIRST
         one, so items rendered at their own aspect lose the white border from the
-        second frame on. Giving every item the cover's aspect makes that crop a
-        no-op: nothing is cut, and the hairline stays even on all of them. Frames
-        that do not match the cover's shape are centred on the white matte rather
-        than cropped, because cropping to fit would throw away the photographer's
-        framing to satisfy a layout rule."""
+        second frame on. The canvas here is not any one frame's shape — with a
+        landscape frame and a portrait frame there is no non-arbitrary way to pick
+        a winner, and whichever lost would be cropped. Instead every frame is
+        scaled to the same area, the canvas is the box that holds all of them, and
+        the space left over is white.
+
+        So the border depth is the same on all four sides of every frame, no frame
+        is cropped, every frame carries the same visual weight, and a group that is
+        all one shape renders exactly as it would have as single posts."""
         if not paths:
             return []
         loaded = [_to_srgb(ImageOps.exif_transpose(Image.open(p))) for p in paths]
         frac = self.border_frac if border else 0.0
-        box = self._canvas_box(loaded[0], frac)
-        return [
-            _encode_jpeg(self._matte(img, frac, canvas_box=box),
-                         self.quality, max_bytes=IG_MAX_BYTES, subsampling=0)
-            for img in loaded
-        ]
+        box, sizes = self._group_layout(loaded, frac)
+        return [_encode_jpeg(self._place(img, box, size), self.quality,
+                             max_bytes=IG_MAX_BYTES, subsampling=0)
+                for img, size in zip(loaded, sizes)]
 
-    def group_canvas(self, cover: Path, border: bool = True) -> tuple[int, int]:
-        """The canvas every frame of a carousel will be rendered onto: the cover's
-        own box. Exposed so the runner can say out loud which frame decided the
-        shape of the post — and since the cover is whichever frame the ranker
-        scored highest, the ranker's score is what picks that shape."""
-        img = _to_srgb(ImageOps.exif_transpose(Image.open(cover)))
-        return self._canvas_box(img, self.border_frac if border else 0.0)
+    def _group_layout(self, images: list[Image.Image],
+                      border_frac: float) -> tuple[tuple[int, int], list[tuple[int, int]]]:
+        """The shared canvas, and the size each frame is drawn at inside it.
+
+        Equal area rather than equal height or equal width: it is the only
+        normalisation that gives a landscape and a portrait frame the same
+        presence on the page instead of making one of them the big one."""
+        cropped = [_crop_to_ig_aspect(i).size for i in images]
+        # Unit area per frame, so the shape alone decides the proportions.
+        unit = [((w / h) ** 0.5, (h / w) ** 0.5) for w, h in cropped]
+        span_w = max(w for w, _ in unit)
+        span_h = max(h for _, h in unit)
+
+        margin = round(self.target_width * border_frac)
+        inner = self.target_width - 2 * margin
+        scale = inner / max(span_w, span_h)
+        box = (round(span_w * scale) + 2 * margin, round(span_h * scale) + 2 * margin)
+        sizes = [(max(1, round(w * scale)), max(1, round(h * scale))) for w, h in unit]
+        return box, sizes
+
+    def _place(self, img: Image.Image, box: tuple[int, int], size: tuple[int, int],
+               bg=(255, 255, 255), sharpen: bool = True) -> Image.Image:
+        """One frame, resized to `size` and centred on a white canvas of `box`."""
+        photo = _crop_to_ig_aspect(img).resize(size, Image.LANCZOS)
+        if sharpen:
+            photo = photo.filter(ImageFilter.UnsharpMask(radius=1.0, percent=60, threshold=2))
+        canvas = Image.new("RGB", box, bg)
+        canvas.paste(photo, ((box[0] - size[0]) // 2, (box[1] - size[1]) // 2))
+        return canvas
+
+    def group_canvas(self, paths: list[Path], border: bool = True) -> tuple[int, int]:
+        """The canvas a carousel of these frames will share. Exposed so the runner
+        can report the shape of the post without re-rendering it."""
+        if not paths:
+            return (0, 0)
+        loaded = [_to_srgb(ImageOps.exif_transpose(Image.open(p))) for p in paths]
+        box, _ = self._group_layout(loaded, self.border_frac if border else 0.0)
+        return box
 
     def _canvas_box(self, img: Image.Image, border_frac: float) -> tuple[int, int]:
         """The canvas this photo would get as a single post. Taking the shared

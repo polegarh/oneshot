@@ -439,3 +439,26 @@ def test_no_command_that_can_publish_leaves_the_post_repeatable(tmp_path, monkey
     assert ig.publishes == 1
     assert PostedLog(tmp_path).load(), f"{command} left nothing in the posted log"
     assert PostedLog(tmp_path).load()[-1]["media_id"] is None
+
+
+def test_a_publisher_can_only_be_obtained_inside_the_boundary():
+    """The claim the whole design rests on: nothing that can publish runs outside
+    publish_attempt. Enforced by there being exactly one construction site rather
+    than by every call site remembering — a new command that publishes has to go
+    through the context manager to get a publisher at all."""
+    import ast
+    import inspect
+
+    tree = ast.parse(inspect.getsource(cli))
+    callers = []
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for call in ast.walk(node):
+            if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "_publisher":
+                callers.append(node.name)
+
+    assert callers == ["publish_attempt"], (
+        f"_publisher is constructed outside the boundary in {set(callers) - {'publish_attempt'}}; "
+        "that code can publish without its outcome being classified"
+    )

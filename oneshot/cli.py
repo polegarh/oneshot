@@ -116,7 +116,8 @@ def _publisher(env_path: str) -> InstagramPublisher:
     store = TokenStore()
     tok = store.refresh_if_stale(store.load(cfg.access_token), http)
     return InstagramPublisher(IGConfig(cfg.user_id, tok.access_token), http,
-                              imgbb_key=env.get("IMGBB_API_KEY"))
+                              imgbb_key=env.get("IMGBB_API_KEY"),
+                              catbox_userhash=env.get("CATBOX_USERHASH"))
 
 
 @contextmanager
@@ -133,6 +134,7 @@ def publish_attempt(env_path: str):
     path existing: code added inside the block is covered without knowing it."""
     pub = _publisher(env_path)
     pub.publish_attempted = False    # the one place the latch is reset
+    pub.arm()                        # and the one place publishing is permitted
     try:
         yield pub
     except PublishAttempted:
@@ -141,6 +143,18 @@ def publish_attempt(env_path: str):
         if pub.publish_attempted:
             raise PublishAttempted(str(exc)) from exc
         raise
+    finally:
+        # Every image this attempt put on a public host comes down here, on the
+        # way out of every path — success, failure, or maybe-live. It is the same
+        # argument as the classification above: a cleanup that each exit has to
+        # remember is a cleanup that the next exit forgets. release() cannot
+        # raise, so it cannot change which of those three happened.
+        try:
+            freed = pub.release()
+            if freed:
+                print(f"  (deleted {freed} public upload(s))", flush=True)
+        except BaseException:
+            pass    # including the watchdog: see release()
 
 
 def _publish(images: ImageService, winner_path: Path, caption: str, env_path: str) -> dict:
@@ -215,6 +229,7 @@ def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,
         staged = stage.load(entry.file, entry.files)
         if staged and not pub.staged_still_usable(staged):
             print("Preflight containers are no longer usable — rebuilding.")
+            pub.adopt(staged)        # expired containers, but the images are still up
             stage.clear(entry.file)
             staged = None
 
@@ -232,6 +247,7 @@ def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,
             if pub.publish_attempted or not staged:
                 raise
             print("Staged carousel failed before publishing — rebuilding containers, one retry.")
+            pub.adopt(staged)
             stage.clear(entry.file)
             record = pub.publish_carousel(images.for_instagram_group(paths), entry.post_caption)
         stage.clear(entry.file)      # inside the block: a failure here is still maybe-live
@@ -454,6 +470,7 @@ def cmd_preflight(args) -> int:
             for item in items:
                 print(f"  {item['file']}: container {item['container_id']} via {item['host']}")
             stage.save(entry.file, entry.files, items)
+            pub.disown(items)    # on disk now; the run that posts them deletes them
     except Exception as exc:
         print(f"Preflight FAILED for {entry.file}: {exc}", flush=True)
         notify("oneshot preflight failed", f"{entry.file}: {exc}")

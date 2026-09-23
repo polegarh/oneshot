@@ -12,8 +12,10 @@ NOW = datetime(2026, 9, 20, 12, 0, tzinfo=timezone.utc)
 NEVER_SLEEP = lambda *_: None
 
 
-def _publisher(http):
-    return publish.InstagramPublisher(IGConfig(user_id="123", access_token="LIVE"), http)
+def _publisher(http, **kw):
+    pub = publish.InstagramPublisher(IGConfig(user_id="123", access_token="LIVE"), http, **kw)
+    pub.arm()          # cli.publish_attempt does this for real; see test_refuses_to_publish_unarmed
+    return pub
 
 
 def _uguu(url="https://h.uguu.se/a.jpg"):

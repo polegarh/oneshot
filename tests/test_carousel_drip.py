@@ -27,6 +27,27 @@ class FakeIG:
         self.publish_attempted = False
         self.staged_per_call = []
         self.caption = None
+        self.armed = False
+        self.uploads = []                  # delete handles this attempt still owes
+        self.released = None               # what release() was given to clean up
+
+    def arm(self):
+        self.armed = True
+
+    def adopt(self, items):
+        for item in items or []:
+            if (item or {}).get("delete"):
+                self.uploads.append(item["delete"])
+
+    def disown(self, items):
+        for item in items or []:
+            handle = (item or {}).get("delete")
+            if handle in self.uploads:
+                self.uploads.remove(handle)
+
+    def release(self):
+        self.released, self.uploads = list(self.uploads), []
+        return len(self.released)
 
     @property
     def published_with_staged(self):
@@ -35,14 +56,20 @@ class FakeIG:
     def prepare_items(self, images, filenames=None, sleep=None):
         self.prepared += 1
         names = filenames or []
-        return [{"container_id": f"C{i}", "image_url": f"u{i}", "host": "uguu", "file": n}
-                for i, n in enumerate(names)]
+        items = [{"container_id": f"C{i}", "image_url": f"u{i}", "host": "0x0.st",
+                  "file": n, "delete": {"host": "0x0.st", "url": f"u{i}", "token": "T"}}
+                 for i, n in enumerate(names)]
+        # The real publisher owes a takedown for every image it uploads from the
+        # moment it uploads it, and only hands that over when disown() is called.
+        self.uploads.extend(i["delete"] for i in items)
+        return items
 
     def staged_still_usable(self, items):
         return self.usable
 
     def publish_carousel(self, images, caption, staged=None, sleep=None):
         self.publish_attempted = False
+        self.adopt(staged)     # as the real one does: staged uploads are ours to delete
         self.staged_per_call.append(staged)
         self.caption = caption
         if self.fail_always or (staged and self.fail_staged):

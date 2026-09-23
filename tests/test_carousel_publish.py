@@ -12,8 +12,10 @@ NOW = datetime(2026, 9, 20, 12, 0, tzinfo=timezone.utc)
 NEVER_SLEEP = lambda *_: None
 
 
-def _publisher(http):
-    return publish.InstagramPublisher(IGConfig(user_id="123", access_token="LIVE"), http)
+def _publisher(http, **kw):
+    pub = publish.InstagramPublisher(IGConfig(user_id="123", access_token="LIVE"), http, **kw)
+    pub.arm()          # cli.publish_attempt does this for real; see test_refuses_to_publish_unarmed
+    return pub
 
 
 def _uguu(url="https://h.uguu.se/a.jpg"):
@@ -134,6 +136,23 @@ def test_staged_still_usable_is_false_when_the_status_call_fails():
 
 # --- the stage on disk -------------------------------------------------------
 
+class _Sink:
+    """Collects what a stage operation displaces, so a test can see it."""
+
+    def __init__(self):
+        self.taken = []
+
+    def adopt(self, items):
+        self.taken += [i["delete"] for i in items or [] if i.get("delete")]
+
+    def disown(self, items):
+        self.taken = [h for h in self.taken
+                      if h not in [i.get("delete") for i in items or []]]
+
+
+_SINK = _Sink()
+
+
 def _stage(tmp_path):
     return ContainerStage(tmp_path)
 
@@ -143,17 +162,17 @@ ITEMS = [{"container_id": "C1", "image_url": "u", "host": "uguu", "file": "A.JPG
 
 def test_stage_roundtrips(tmp_path):
     s = _stage(tmp_path)
-    s.save("A.JPG", ["A.JPG"], ITEMS, now=NOW)
-    assert s.load("A.JPG", ["A.JPG"], now=NOW) == ITEMS
+    s.save("A.JPG", ["A.JPG"], ITEMS, _SINK, now=NOW)
+    assert s.load("A.JPG", ["A.JPG"], _SINK, now=NOW) == ITEMS
 
 
 def test_stage_is_refused_once_it_is_too_old_to_trust(tmp_path):
     s = _stage(tmp_path)
-    s.save("A.JPG", ["A.JPG"], ITEMS, now=NOW)
+    s.save("A.JPG", ["A.JPG"], ITEMS, _SINK, now=NOW)
     fresh = NOW + timedelta(hours=publish.STAGE_SAFE_TTL_HOURS - 1)
     stale = NOW + timedelta(hours=publish.STAGE_SAFE_TTL_HOURS)
-    assert s.load("A.JPG", ["A.JPG"], now=fresh) == ITEMS
-    assert s.load("A.JPG", ["A.JPG"], now=stale) is None
+    assert s.load("A.JPG", ["A.JPG"], _SINK, now=fresh) == ITEMS
+    assert s.load("A.JPG", ["A.JPG"], _SINK, now=stale) is None
 
 
 def test_stage_safety_margin_sits_inside_metas_expiry():
@@ -162,23 +181,23 @@ def test_stage_safety_margin_sits_inside_metas_expiry():
 
 def test_stage_is_refused_when_the_post_changed(tmp_path):
     s = _stage(tmp_path)
-    s.save("A.JPG", ["A.JPG", "B.JPG"], ITEMS, now=NOW)
-    assert s.load("A.JPG", ["A.JPG", "C.JPG"], now=NOW) is None
+    s.save("A.JPG", ["A.JPG", "B.JPG"], ITEMS, _SINK, now=NOW)
+    assert s.load("A.JPG", ["A.JPG", "C.JPG"], _SINK, now=NOW) is None
 
 
 def test_stage_clear_and_missing_reads_are_quiet(tmp_path):
     s = _stage(tmp_path)
-    assert s.load("NOPE.JPG", ["NOPE.JPG"], now=NOW) is None
-    s.save("A.JPG", ["A.JPG"], ITEMS, now=NOW)
-    s.clear("A.JPG")
-    assert s.load("A.JPG", ["A.JPG"], now=NOW) is None
+    assert s.load("NOPE.JPG", ["NOPE.JPG"], _SINK, now=NOW) is None
+    s.save("A.JPG", ["A.JPG"], ITEMS, _SINK, now=NOW)
+    s.clear("A.JPG", _SINK)
+    assert s.load("A.JPG", ["A.JPG"], _SINK, now=NOW) is None
 
 
 def test_stage_survives_a_corrupt_file(tmp_path):
     s = _stage(tmp_path)
     s.path.parent.mkdir(parents=True, exist_ok=True)
     s.path.write_text("{not json")
-    assert s.load("A.JPG", ["A.JPG"], now=NOW) is None
+    assert s.load("A.JPG", ["A.JPG"], _SINK, now=NOW) is None
 
 
 # --- the one line the whole blocker fix rests on ---------------------------
@@ -304,13 +323,50 @@ def test_only_the_boundary_and_the_publish_call_touch_the_latch():
     same assignment without spaces, through setattr, or in a tuple unpack. It now
     walks the class and allows the attribute to be assigned in exactly two places
     — __init__, which initialises it, and _publish_container, which sets it True
-    before the request. Any other method touching it at all is a violation
-    whatever the spelling or the value."""
+    before the request. Any other place touching it at all is a violation
+    whatever the spelling or the value.
+
+    THIS CHECK IS DELIBERATELY PERMISSIVE ABOUT *WHERE*, AND IT IS ONLY SAFE TO BE
+    BECAUSE *WHAT VALUE* IS COVERED BEHAVIOURALLY, by
+    test_the_latch_survives_a_second_failure and
+    test_publish_sets_the_latch_before_the_request above. Allowing __init__ and
+    _publish_container says nothing about the values they assign; if those two
+    behavioural tests were weakened or deleted, this one would keep passing while
+    the latch stopped latching. The pair is the check. Neither half is.
+    (The same note lives beside the boundary walker in tests/test_carousel_drip.py.)"""
     import ast
     import inspect
 
-    tree = ast.parse(inspect.getsource(publish.InstagramPublisher))
-    touched = []
+    touched = sorted(set(_assignments_of(publish.InstagramPublisher, "publish_attempted")))
+    assert touched == ["__init__", "_publish_container"], (
+        f"the latch is assigned in {touched}; only __init__ may initialise it "
+        "and only _publish_container may set it"
+    )
+
+
+def _assignments_of(obj, attribute):
+    """Every scope that assigns `attribute`, by name, with the class body itself
+    reported as "<class body>" rather than going unseen.
+
+    Two ways to be blind here, both of which this walker had:
+
+    `ast.walk` filtered to ast.FunctionDef misses `async def` entirely —
+    issubclass(ast.AsyncFunctionDef, ast.FunctionDef) is False — so an async
+    method could assign the latch and this check would stay green.
+
+    And walking only function bodies misses `publish_attempted = False` written
+    in the class body as a class attribute, which is an ordinary thing for
+    someone to write and reads as harmless.
+
+    Neither is reachable today: there are no async methods, and a class
+    attribute would be shadowed by __init__ anyway. That is exactly why it is
+    worth fixing now and saying so here — a guard that is correct by accident
+    stops guarding the moment the accident does, and the person who writes the
+    first `async def` inherits a check that silently stopped checking."""
+    import ast
+    import inspect
+
+    found = []
 
     def targets_of(node):
         if isinstance(node, ast.Assign):
@@ -319,19 +375,22 @@ def test_only_the_boundary_and_the_publish_call_touch_the_latch():
             return [node.target]
         return []
 
-    for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
-        for node in ast.walk(fn):
-            for target in targets_of(node):
+    def visit(node, scope):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, child.name)
+                continue
+            for target in targets_of(child):
                 parts = target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target]
-                if any(getattr(p, "attr", None) == "publish_attempted" for p in parts):
-                    touched.append(fn.name)
-            if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "setattr":
-                named = [a for a in node.args[1:2]
-                         if isinstance(a, ast.Constant) and a.value == "publish_attempted"]
-                if named:
-                    touched.append(fn.name)
+                for part in parts:
+                    # .attr for self.x = ...; .id for a bare class attribute.
+                    if attribute in (getattr(part, "attr", None), getattr(part, "id", None)):
+                        found.append(scope)
+            if isinstance(child, ast.Call) and getattr(child.func, "id", None) == "setattr":
+                if any(isinstance(a, ast.Constant) and a.value == attribute
+                       for a in child.args[1:2]):
+                    found.append(scope)
+            visit(child, scope)
 
-    assert sorted(set(touched)) == ["__init__", "_publish_container"], (
-        f"the latch is assigned in {sorted(set(touched))}; only __init__ may "
-        "initialise it and only _publish_container may set it"
-    )
+    visit(ast.parse(inspect.getsource(obj)), "<class body>")
+    return found

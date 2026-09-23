@@ -9,6 +9,7 @@ from oneshot import cli
 from oneshot.models import IGConfig
 from oneshot.services import ContainerStage, ImageService, PostedLog, Queue
 from oneshot.services import publish as pubmod
+from oneshot.services.publish import DeleteHandle, _public_item
 from tests.conftest import make_jpeg
 
 
@@ -27,6 +28,28 @@ class FakeIG:
         self.publish_attempted = False
         self.staged_per_call = []
         self.caption = None
+        self.armed = False
+        self.uploads = []                  # delete handles this attempt still owes
+        self.released = []                 # everything release() has taken down
+
+    def arm(self):
+        self.armed = True
+
+    def adopt(self, items):
+        for item in items or []:
+            if (item or {}).get("delete"):
+                self.uploads.append(item["delete"])
+
+    def disown(self, items):
+        for item in items or []:
+            handle = (item or {}).get("delete")
+            if handle in self.uploads:
+                self.uploads.remove(handle)
+
+    def release(self):
+        pending, self.uploads = self.uploads, []
+        self.released += pending           # cumulative: there can be more than one boundary
+        return len(pending)
 
     @property
     def published_with_staged(self):
@@ -35,16 +58,38 @@ class FakeIG:
     def prepare_items(self, images, filenames=None, sleep=None):
         self.prepared += 1
         names = filenames or []
-        return [{"container_id": f"C{i}", "image_url": f"u{i}", "host": "uguu", "file": n}
-                for i, n in enumerate(names)]
+        items = [{"container_id": f"C{i}", "image_url": f"u{i}", "host": "0x0.st",
+                  "file": n, "delete": DeleteHandle("0x0.st", "T", url=f"u{i}")}
+                 for i, n in enumerate(names)]
+        # The real publisher owes a takedown for every image it uploads from the
+        # moment it uploads it, and only hands that over when disown() is called.
+        self.uploads.extend(i["delete"] for i in items)
+        return items
 
     def staged_still_usable(self, items):
         return self.usable
 
+    def _build(self, n):
+        """What _container_for does per image: upload first, THEN the container.
+
+        The fake used to skip the upload, which is why nothing here could see a
+        stage discarded without adopting — the paths under test had no uploads
+        to orphan. A fake that does not do the thing under test cannot be the
+        evidence about it."""
+        items = []
+        for i in range(n):
+            handle = DeleteHandle("0x0.st", "T", url=f"live{i}")
+            self.uploads.append(handle)          # owed from the moment it uploads
+            items.append({"container_id": f"L{i}", "image_url": f"live{i}",
+                          "host": "0x0.st", "delete": handle})
+        return items
+
     def publish_carousel(self, images, caption, staged=None, sleep=None):
         self.publish_attempted = False
+        self.adopt(staged)     # as the real one does: staged uploads are ours to delete
         self.staged_per_call.append(staged)
         self.caption = caption
+        items = staged or self._build(len(images) or 1)
         if self.fail_always or (staged and self.fail_staged):
             raise self.fail_with               # before publishing
         self.publish_attempted = True          # media_publish has now been sent
@@ -52,13 +97,15 @@ class FakeIG:
         if self.fail_after_publish:
             raise self.fail_with               # Instagram already has the post
         return {"media_id": "M1", "permalink": "https://instagram.com/p/M1",
-                "image_url": "u0", "host": "uguu", "carousel": True}
+                "image_url": "u0", "host": "uguu", "carousel": True,
+                "items": [_public_item(i) for i in items]}
 
     def publish(self, image, caption, sleep=None):
         """The single-image path. Same failure points as the carousel one, or the
         manual command's handling goes untested."""
         self.publish_attempted = False
         self.caption = caption
+        self._build(1)
         if self.fail_always:
             raise self.fail_with
         self.publish_attempted = True
@@ -84,7 +131,7 @@ def carousel(tmp_path, monkeypatch):
 
 def test_preflight_builds_and_records_the_containers(tmp_path, carousel):
     assert cli.main(["preflight", str(tmp_path)]) == 0
-    staged = ContainerStage(tmp_path).load("A.JPG", ["A.JPG", "B.JPG"])
+    staged = ContainerStage(tmp_path).load("A.JPG", ["A.JPG", "B.JPG"], FakeIG())
     assert [i["file"] for i in staged] == ["A.JPG", "B.JPG"]
     assert carousel.prepared == 1
 
@@ -130,8 +177,8 @@ def test_post_next_ignores_a_stage_that_aged_out(tmp_path, carousel):
     cli.main(["preflight", str(tmp_path)])
     stale = datetime.now(timezone.utc) - timedelta(hours=pubmod.STAGE_SAFE_TTL_HOURS + 1)
     stage = ContainerStage(tmp_path)
-    items = stage.load("A.JPG", ["A.JPG", "B.JPG"])
-    stage.save("A.JPG", ["A.JPG", "B.JPG"], items, now=stale)
+    items = stage.load("A.JPG", ["A.JPG", "B.JPG"], FakeIG())
+    stage.save("A.JPG", ["A.JPG", "B.JPG"], items, FakeIG(), now=stale)
     assert cli.main(["post-next", str(tmp_path), "--force"]) == 0
     assert carousel.published_with_staged is None
 
@@ -181,7 +228,7 @@ def test_an_uncertain_post_is_recorded_so_the_owner_can_check(tmp_path, carousel
     assert "outcome_unknown" in rec
     assert rec["files"] == ["A.JPG", "B.JPG"]
     assert Queue(tmp_path).load() == []                    # retired, not left to fire again
-    assert ContainerStage(tmp_path).load("A.JPG", ["A.JPG", "B.JPG"]) is None
+    assert ContainerStage(tmp_path).load("A.JPG", ["A.JPG", "B.JPG"], FakeIG()) is None
 
 
 def test_a_failure_before_publishing_leaves_the_post_queued_to_try_again(tmp_path, carousel):
@@ -243,7 +290,7 @@ def test_the_real_watchdog_does_not_trigger_a_rebuild(tmp_path, carousel, monkey
 def test_a_published_carousel_clears_its_stage(tmp_path, carousel):
     cli.main(["preflight", str(tmp_path)])
     cli.main(["post-next", str(tmp_path), "--force"])
-    assert ContainerStage(tmp_path).load("A.JPG", ["A.JPG", "B.JPG"]) is None
+    assert ContainerStage(tmp_path).load("A.JPG", ["A.JPG", "B.JPG"], FakeIG()) is None
 
 
 def test_a_published_carousel_logs_every_frame_and_empties_the_queue(tmp_path, carousel):
@@ -469,6 +516,14 @@ def _calls_of(module, name):
     return found
 
 
+# The latch whitelist in tests/test_carousel_publish.py is permissive about WHERE
+# publish_attempted may be assigned, and is only safe to be because WHAT VALUE is
+# assigned is covered behaviourally by the tests beside it in that file. The two
+# halves are one check; weakening either silently unsafes the other. The note is
+# written in both files, naming the other, because the dependency is between
+# files and nothing in either one would otherwise show it.
+
+
 def test_a_publisher_can_only_be_obtained_inside_the_boundary():
     """The claim the whole design rests on: nothing that can publish runs outside
     publish_attempt. Only publish and publish_carousel can publish, both are
@@ -487,8 +542,36 @@ def test_a_publisher_can_only_be_obtained_inside_the_boundary():
 
 def test_a_publisher_is_constructed_in_exactly_one_place():
     """The other link in the chain. A second construction site would let a caller
-    skip _publisher entirely, which is the residual gap this closes."""
-    import oneshot.services.publish as pubsrc
-    extra = set(_calls_of(cli, "InstagramPublisher")) - {"_publisher"}
-    assert not extra, f"extra publisher construction sites in cli: {extra}"
-    assert not _calls_of(pubsrc, "InstagramPublisher"), "the publisher builds itself"
+    skip _publisher entirely, which is the residual gap this closes.
+
+    Scans EVERY module in the package, not just cli and publish. Checking the two
+    modules that happen to mention InstagramPublisher today makes the check a
+    description of the current import graph rather than a rule: a new module —
+    a scheduler, a retry helper, a second entry point — is exactly where someone
+    would build their own publisher, and it is the one place the old version of
+    this test could not look.
+
+    What this CANNOT see is a publisher built outside the repo entirely. Nothing
+    static can. That case is closed at runtime instead, by arming: see
+    test_an_unarmed_publisher_refuses_to_publish in tests/test_host_retention.py."""
+    import importlib
+    import pkgutil
+
+    import oneshot
+
+    offenders = {}
+    for mod in pkgutil.walk_packages(oneshot.__path__, prefix="oneshot."):
+        module = importlib.import_module(mod.name)
+        allowed = {"_publisher"} if module is cli else set()
+        try:
+            extra = set(_calls_of(module, "InstagramPublisher")) - allowed
+        except (OSError, TypeError):
+            continue                       # no source to read; nothing to check
+        if extra:
+            offenders[mod.name] = extra
+
+    assert not offenders, (
+        f"publisher construction sites outside cli._publisher: {offenders}; "
+        "code that builds its own publisher can publish without the boundary "
+        "classifying the outcome"
+    )

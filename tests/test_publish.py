@@ -7,10 +7,11 @@ from oneshot.services import publish
 
 
 class FakeResp:
-    def __init__(self, json_data=None, text="", status=200):
+    def __init__(self, json_data=None, text="", status=200, headers=None):
         self._json = json_data
         self.text = text
         self.status_code = status
+        self.headers = headers or {}       # 0x0.st returns the delete token in one
 
     def json(self):
         return self._json
@@ -100,8 +101,10 @@ def test_host_chain_orders_reliable_hosts_first():
     assert "imgbb" in [n for n, _ in publish.host_chain("KEY")]
 
 
-def _publisher(http):
-    return publish.InstagramPublisher(IGConfig(user_id="123", access_token="LIVE"), http)
+def _publisher(http, **kw):
+    pub = publish.InstagramPublisher(IGConfig(user_id="123", access_token="LIVE"), http, **kw)
+    pub.arm()          # cli.publish_attempt does this for real; see test_refuses_to_publish_unarmed
+    return pub
 
 
 def test_wait_finished_polls_until_ready():

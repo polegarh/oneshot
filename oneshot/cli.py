@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .config import load_env, photos_dir
 from .models import MAX_CAROUSEL_ITEMS, IGConfig, Verdict
-from .services.publish import CONTAINER_TTL_HOURS
+from .services.publish import CONTAINER_TTL_HOURS, PublishAttempted
 from .services import (
     ContainerStage, ImageService, InstagramPublisher, PostedLog, Queue, TokenStore,
     build_session, capture_time, prep,
@@ -123,7 +123,20 @@ def _publish(images: ImageService, winner_path: Path, caption: str, env_path: st
     pub = _publisher(env_path)
     image = images.for_instagram(winner_path)
     print(f"Staged {winner_path.name} ({len(image) // 1024} KB). Publishing…")
-    return pub.publish(image, caption)
+    try:
+        return pub.publish(image, caption)
+    except Exception as exc:
+        raise _maybe_live(pub, exc) from exc
+
+
+def _maybe_live(pub, exc: Exception) -> Exception:
+    """Label a failure that may already have reached Instagram.
+
+    Not retrying was only half the problem. A failure after media_publish left
+    nothing in the posted log and the entry still queued, so the next retry slot
+    twenty minutes later published the same post again — the duplicate moved, it
+    did not go away. The caller needs to tell the two cases apart to stop it."""
+    return PublishAttempted(str(exc)) if pub.publish_attempted else exc
 
 
 def _announce_shape(images: ImageService, queue: Queue, entry) -> None:
@@ -168,10 +181,12 @@ def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,
         record = pub.publish_carousel(
             [] if staged else images.for_instagram_group(paths),
             entry.post_caption, staged=staged)
-    except TimeoutError:
-        raise            # the watchdog fired; the budget is gone and the post may be live
-    except Exception:
-        if not staged or pub.publish_attempted:
+    except TimeoutError as exc:
+        raise _maybe_live(pub, exc) from exc   # the budget is gone; the post may be live
+    except Exception as exc:
+        if pub.publish_attempted:
+            raise _maybe_live(pub, exc) from exc
+        if not staged:
             raise
         # Only reachable while the failure is provably before media_publish, so
         # the rebuild cannot duplicate a post Instagram already accepted. The
@@ -327,6 +342,26 @@ def cmd_post_next(args) -> int:
     try:
         with watchdog(DRIP_TIMEOUT_SECONDS):
             record = _publish_entry(ImageService(), queue, entry, folder, args.env)
+    except PublishAttempted as exc:
+        # Instagram may have the post and we have no way to ask. Retire the entry
+        # as if it went out: a post we skipped costs one day, a duplicate is on the
+        # account for good. The log says outcome_unknown so the owner can check.
+        ContainerStage(folder).clear(entry.file)
+        PostedLog(folder).append({
+            "day": entry.capture_date,
+            "winner": entry.file,
+            "files": list(entry.files),
+            "caption": entry.post_caption,
+            "posted_at": datetime.now(timezone.utc).isoformat(),
+            "source": "drip",
+            "media_id": None,
+            "outcome_unknown": str(exc),
+        })
+        queue.mark_posted(entry)
+        print(f"Drip UNCERTAIN for {entry.file}: {exc}. It may have published — "
+              f"not retrying. Check the account.", flush=True)
+        notify("oneshot drip uncertain", f"{entry.file} may have posted — check the account")
+        return 1
     except Exception as exc:
         print(f"Drip FAILED for {entry.file}: {exc}", flush=True)
         notify("oneshot drip failed", f"{entry.file}: {exc}")

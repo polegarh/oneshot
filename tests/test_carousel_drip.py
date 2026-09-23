@@ -15,9 +15,10 @@ class FakeIG:
     """Stands in for InstagramPublisher, recording how it was asked to work."""
 
     def __init__(self, usable=True, fail_staged=False, fail_after_publish=False,
-                 fail_with=RuntimeError("container expired")):
+                 fail_always=False, fail_with=RuntimeError("container expired")):
         self.usable = usable
         self.fail_staged = fail_staged
+        self.fail_always = fail_always          # fails before publishing, staged or not
         self.fail_after_publish = fail_after_publish
         self.fail_with = fail_with
         self.prepared = 0
@@ -43,7 +44,7 @@ class FakeIG:
         self.publish_attempted = False
         self.staged_per_call.append(staged)
         self.caption = caption
-        if staged and self.fail_staged:
+        if self.fail_always or (staged and self.fail_staged):
             raise self.fail_with               # before publishing
         self.publish_attempted = True          # media_publish has now been sent
         self.publishes += 1
@@ -147,6 +148,55 @@ def test_a_failure_after_the_post_is_live_never_retries(tmp_path, carousel):
     carousel.fail_after_publish = True
     assert cli.main(["post-next", str(tmp_path), "--force"]) == 1     # reported as failed
     assert carousel.publishes == 1                                    # NOT twice
+
+
+def test_a_post_that_may_be_live_is_not_published_again_by_the_next_run(tmp_path, carousel):
+    """Not retrying inside the run only moved the duplicate. With nothing logged
+    and the entry still queued, the retry slot twenty minutes later published the
+    same post again."""
+    cli.main(["preflight", str(tmp_path)])
+    carousel.fail_after_publish = True
+    cli.main(["post-next", str(tmp_path), "--force"])
+    assert cli.main(["post-next", str(tmp_path), "--force"]) == 0     # nothing left to do
+    assert carousel.publishes == 1
+
+
+def test_an_uncertain_post_is_recorded_so_the_owner_can_check(tmp_path, carousel):
+    cli.main(["preflight", str(tmp_path)])
+    carousel.fail_after_publish = True
+    cli.main(["post-next", str(tmp_path), "--force"])
+
+    rec = PostedLog(tmp_path).load()[-1]
+    assert rec["media_id"] is None
+    assert "outcome_unknown" in rec
+    assert rec["files"] == ["A.JPG", "B.JPG"]
+    assert Queue(tmp_path).load() == []                    # retired, not left to fire again
+    assert ContainerStage(tmp_path).load("A.JPG", ["A.JPG", "B.JPG"]) is None
+
+
+def test_a_failure_before_publishing_leaves_the_post_queued_to_try_again(tmp_path, carousel):
+    """The other half. A genuine pre-publish failure — every image host down, say
+    — must NOT retire the entry; tomorrow should try it again."""
+    cli.main(["preflight", str(tmp_path)])
+    carousel.fail_always = True
+    carousel.fail_with = RuntimeError("all image hosts failed")
+
+    assert cli.main(["post-next", str(tmp_path), "--force"]) == 1
+    assert carousel.publishes == 0
+    assert [e.file for e in Queue(tmp_path).load()] == ["A.JPG"]      # still there for tomorrow
+    assert PostedLog(tmp_path).load() == []
+
+
+def test_a_watchdog_timeout_during_publishing_retires_the_post(tmp_path, carousel):
+    """A timeout mid-publish is the case where Instagram has the post and we do
+    not have the answer, so it must be treated as maybe-live, not as a failure to
+    try again."""
+    cli.main(["preflight", str(tmp_path)])
+    carousel.fail_after_publish = True
+    carousel.fail_with = TimeoutError("post-next exceeded its budget")
+    assert cli.main(["post-next", str(tmp_path), "--force"]) == 1
+    assert carousel.publishes == 1
+    assert Queue(tmp_path).load() == []
 
 
 def test_a_watchdog_timeout_never_retries(tmp_path, carousel):

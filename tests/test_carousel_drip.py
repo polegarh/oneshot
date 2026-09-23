@@ -442,19 +442,31 @@ def test_no_command_that_can_publish_leaves_the_post_repeatable(tmp_path, monkey
 
 
 def _calls_of(module, name):
-    """Every function in `module` that calls `name`."""
+    """Every enclosing function that calls `name`, with module scope reported as
+    "<module>" rather than going unseen.
+
+    Walking only FunctionDef bodies misses a call at module scope, and
+    `_PUB = _publisher(env)` as a cached publisher is an ordinary thing for
+    someone to write — it would bypass the boundary at import time and the check
+    would stay green."""
     import ast
     import inspect
-    tree = ast.parse(inspect.getsource(module))
-    out = []
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for call in ast.walk(node):
-            f = call.func if isinstance(call, ast.Call) else None
-            if getattr(f, "id", None) == name or getattr(f, "attr", None) == name:
-                out.append(node.name)
-    return out
+
+    found = []
+
+    def visit(node, scope):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, child.name)
+                continue
+            if isinstance(child, ast.Call):
+                func = child.func
+                if name in (getattr(func, "id", None), getattr(func, "attr", None)):
+                    found.append(scope)
+            visit(child, scope)
+
+    visit(ast.parse(inspect.getsource(module)), "<module>")
+    return found
 
 
 def test_a_publisher_can_only_be_obtained_inside_the_boundary():
@@ -463,9 +475,13 @@ def test_a_publisher_can_only_be_obtained_inside_the_boundary():
     methods on a publisher, and a publisher has exactly one construction site
     reached from exactly one place — so code that cannot obtain a publisher
     cannot publish."""
-    assert _calls_of(cli, "_publisher") == ["publish_attempt"], (
-        "_publisher is reachable outside the boundary; that code could publish "
-        "without its outcome being classified"
+    # A set, not a list: two legitimate calls inside publish_attempt — an if/else
+    # on the env path, say — would fail list equality and report "outside the
+    # boundary in set()", sending the next reader after a culprit that is not there.
+    outside = set(_calls_of(cli, "_publisher")) - {"publish_attempt"}
+    assert not outside, (
+        f"_publisher is reachable outside the boundary in {outside}; that code "
+        "could publish without its outcome being classified"
     )
 
 
@@ -473,7 +489,6 @@ def test_a_publisher_is_constructed_in_exactly_one_place():
     """The other link in the chain. A second construction site would let a caller
     skip _publisher entirely, which is the residual gap this closes."""
     import oneshot.services.publish as pubsrc
-    built_in_cli = _calls_of(cli, "InstagramPublisher")
-    built_in_lib = _calls_of(pubsrc, "InstagramPublisher")
-    assert built_in_cli == ["_publisher"], f"extra construction sites in cli: {built_in_cli}"
-    assert built_in_lib == [], f"the publisher builds itself somewhere: {built_in_lib}"
+    extra = set(_calls_of(cli, "InstagramPublisher")) - {"_publisher"}
+    assert not extra, f"extra publisher construction sites in cli: {extra}"
+    assert not _calls_of(pubsrc, "InstagramPublisher"), "the publisher builds itself"

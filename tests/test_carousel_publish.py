@@ -263,10 +263,75 @@ def test_publish_attempted_is_a_latch_not_a_per_call_flag():
     )
 
 
-def test_only_the_boundary_resets_the_latch():
-    """Nothing inside the publisher may clear it — that is what made it a per-call
-    flag. Exactly one assignment of False should exist, and not in this module."""
+def test_the_latch_holds_across_calls_on_the_single_post_path():
+    """The same property as the carousel test above, on publish().
+
+    This is the path the `oneshot post` double-post lived on, and nothing
+    behavioural covered its latch — a reset here was caught only by a string
+    match, which one deleted space defeats."""
+    calls = {"n": 0}
+
+    def handler(method, url, params):
+        if "uguu.se" in url:
+            return _uguu()
+        if url.endswith("/123/media"):
+            calls["n"] += 1
+            if calls["n"] > 1:                      # everything after the first post fails
+                return FakeResp({"error": {"message": "nope"}}, status=500)
+            return FakeResp({"id": "C1"})
+        if method == "GET":
+            return FakeResp({"status_code": "FINISHED"})
+        if url.endswith("/media_publish"):
+            return FakeResp({"id": "M1"})
+        return FakeResp({"permalink": "p"})
+
+    pub = _publisher(FakeHTTP(handler))
+    pub.publish(b"a", "first", sleep=NEVER_SLEEP)
+    assert pub.publish_attempted is True
+
+    with pytest.raises(RuntimeError):
+        pub.publish(b"b", "second", sleep=NEVER_SLEEP)
+    assert pub.publish_attempted is True, (
+        "the flag must latch: a later failure cannot un-say that a post went out"
+    )
+
+
+def test_only_the_boundary_and_the_publish_call_touch_the_latch():
+    """Structural, not textual.
+
+    This started as a count of the literal string "publish_attempted = False",
+    which is a lint rather than an assertion about behaviour: it cannot see the
+    same assignment without spaces, through setattr, or in a tuple unpack. It now
+    walks the class and allows the attribute to be assigned in exactly two places
+    — __init__, which initialises it, and _publish_container, which sets it True
+    before the request. Any other method touching it at all is a violation
+    whatever the spelling or the value."""
+    import ast
     import inspect
-    src = inspect.getsource(publish.InstagramPublisher)
-    assert src.count("publish_attempted = False") == 1, \
-        "only __init__ may initialise the latch; no method may reset it"
+
+    tree = ast.parse(inspect.getsource(publish.InstagramPublisher))
+    touched = []
+
+    def targets_of(node):
+        if isinstance(node, ast.Assign):
+            return node.targets
+        if isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            return [node.target]
+        return []
+
+    for fn in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        for node in ast.walk(fn):
+            for target in targets_of(node):
+                parts = target.elts if isinstance(target, (ast.Tuple, ast.List)) else [target]
+                if any(getattr(p, "attr", None) == "publish_attempted" for p in parts):
+                    touched.append(fn.name)
+            if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "setattr":
+                named = [a for a in node.args[1:2]
+                         if isinstance(a, ast.Constant) and a.value == "publish_attempted"]
+                if named:
+                    touched.append(fn.name)
+
+    assert sorted(set(touched)) == ["__init__", "_publish_container"], (
+        f"the latch is assigned in {sorted(set(touched))}; only __init__ may "
+        "initialise it and only _publish_container may set it"
+    )

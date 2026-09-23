@@ -19,8 +19,16 @@ def _dupe_target(entry: dict) -> str | None:
 
 
 def _capture_day(src: Path) -> str:
+    """EXIF first. Edited exports often have it stripped, and dating those to
+    today would sort them behind frames shot after them, so fall back to the
+    file's own mtime."""
     ct = capture_time(src)
-    return (ct.date() if ct else datetime.now().date()).isoformat()
+    if ct:
+        return ct.date().isoformat()
+    try:
+        return datetime.fromtimestamp(src.stat().st_mtime).date().isoformat()
+    except OSError:
+        return datetime.now().date().isoformat()
 
 
 class Queue:
@@ -121,6 +129,20 @@ class PostedLog:
 
     def posted_for_day(self, day: str) -> dict | None:
         return next((r for r in self.load() if r.get("day") == day), None)
+
+    def last_posted_at(self) -> datetime | None:
+        """Timestamp of the most recent post, whatever day it landed on."""
+        stamps = []
+        for r in self.load():
+            ts = r.get("posted_at")
+            if not ts:
+                continue
+            try:
+                parsed = datetime.fromisoformat(ts)
+            except ValueError:
+                continue
+            stamps.append(parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc))
+        return max(stamps) if stamps else None
 
     def posted_on(self, day) -> dict | None:
         """The record actually published on local calendar date `day` (by posted_at)."""

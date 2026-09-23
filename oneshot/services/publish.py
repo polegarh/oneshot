@@ -15,6 +15,23 @@ REFRESH_AFTER_DAYS = 30
 
 _USER_AGENT = "oneshot/0.1 (personal photo poster)"   # some hosts 403 the default UA
 
+CONNECT_TIMEOUT = 10
+READ_TIMEOUT = 60
+
+
+def build_session(timeout: tuple[float, float] = (CONNECT_TIMEOUT, READ_TIMEOUT)):
+    """requests applies no default timeout, so a stalled socket blocks forever —
+    and launchd will not start the next run while this one lives, which silently
+    costs every following night. Every request gets a ceiling."""
+    import requests
+
+    class _TimeoutSession(requests.Session):
+        def request(self, *args, **kwargs):
+            kwargs.setdefault("timeout", timeout)
+            return super().request(*args, **kwargs)
+
+    return _TimeoutSession()
+
 
 def _ok(r, label: str):
     """Raise on error, surfacing Meta's reason but not the token-bearing URL."""

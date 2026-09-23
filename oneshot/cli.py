@@ -1,19 +1,25 @@
 from __future__ import annotations
 
 import argparse
+import signal
 import subprocess
 import sys
-from datetime import datetime, timezone
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .config import load_env, photos_dir
 from .models import IGConfig, Verdict
 from .services import (
-    ImageService, InstagramPublisher, PostedLog, Queue, TokenStore, capture_time, prep,
+    ImageService, InstagramPublisher, PostedLog, Queue, TokenStore, build_session,
+    capture_time, prep,
 )
 
 DEFAULT_FOLDER = photos_dir()
 QUEUE_SCORE_MIN = 8.0
+DRIP_TIMEOUT_SECONDS = 600
+MIN_HOURS_BETWEEN_POSTS = 12
+RETRY_OFFSETS = ((0, 0), (0, 20), (0, 40), (1, 0), (2, 0))
 
 
 def winner_day(folder: Path, winner: str) -> str:
@@ -22,21 +28,81 @@ def winner_day(folder: Path, winner: str) -> str:
 
 
 def drip_gate(folder: Path, now: datetime, force: bool = False) -> tuple[bool, str]:
-    """At most one post per calendar day. No time-of-day gate: a laptop asleep at
-    the scheduled hour runs the missed job on wake, and that catch-up should post,
-    not skip. The per-day check stops a wake-up run and a later scheduled run from
-    doubling up."""
+    """At most one post per calendar day, and never two inside
+    MIN_HOURS_BETWEEN_POSTS. No time-of-day gate: a laptop asleep at the
+    scheduled hour runs the missed job on wake, and that catch-up should post,
+    not skip. The spacing rule is what keeps a late-night catch-up and the next
+    morning's wake-up from landing back to back — a calendar day alone reads
+    those as two different days."""
     if force:
         return True, ""
-    rec = PostedLog(folder).posted_on(now.date())
+    log = PostedLog(folder)
+    rec = log.posted_on(now.date())
     if rec:
         return False, f"already posted today ({rec.get('winner')})"
+    last = log.last_posted_at()
+    if last:
+        gap = now - last
+        if gap < timedelta(hours=MIN_HOURS_BETWEEN_POSTS):
+            hours = gap.total_seconds() / 3600
+            return False, (f"last post was {hours:.1f}h ago "
+                           f"(minimum {MIN_HOURS_BETWEEN_POSTS}h apart)")
     return True, ""
 
 
+@contextmanager
+def watchdog(seconds: int = DRIP_TIMEOUT_SECONDS):
+    """Bound the whole run. launchd refuses to start the next firing while this
+    one is alive, so an unbounded hang costs every following night, not just
+    tonight."""
+    if not hasattr(signal, "SIGALRM"):
+        yield
+        return
+
+    def _expire(signum, frame):
+        raise TimeoutError(f"post-next exceeded {seconds}s — aborting so the next run can start")
+
+    previous = signal.signal(signal.SIGALRM, _expire)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def notify(title: str, message: str) -> None:
+    """Surface drip failures on the desktop; silence read as success for 8 days."""
+    if sys.platform != "darwin":
+        return
+    text = message.replace('"', "'")[:200]
+    try:
+        subprocess.run(
+            ["osascript", "-e", f'display notification "{text}" with title "{title}"'],
+            check=False, capture_output=True, timeout=10)
+    except Exception:
+        pass
+
+
+def schedule_entries(hour: int) -> list[tuple[int, int]]:
+    """The scheduled slot plus retries, clamped to the same calendar day: the
+    once-per-day gate is what makes a retry a no-op, so a slot that crossed
+    midnight would read as a fresh day and post twice."""
+    return [(hour + dh, dm) for dh, dm in RETRY_OFFSETS if hour + dh <= 23]
+
+
+def render_schedule(hour: int) -> str:
+    rows = []
+    for h, m in schedule_entries(hour):
+        rows.append("        <dict>\n"
+                    f"            <key>Hour</key><integer>{h}</integer>\n"
+                    f"            <key>Minute</key><integer>{m}</integer>\n"
+                    "        </dict>")
+    return "\n".join(rows)
+
+
 def _publish(images: ImageService, winner_path: Path, caption: str, env_path: str) -> dict:
-    import requests
-    http = requests.Session()
+    http = build_session()
     env = load_env(env_path)
     cfg = IGConfig.from_env(env)
     store = TokenStore()
@@ -177,7 +243,14 @@ def cmd_post_next(args) -> int:
     if not winner_path.exists():
         raise SystemExit(f"queued file missing from queue/: {winner_path}")
 
-    record = _publish(ImageService(), winner_path, entry.caption, args.env)
+    try:
+        with watchdog(DRIP_TIMEOUT_SECONDS):
+            record = _publish(ImageService(), winner_path, entry.caption, args.env)
+    except Exception as exc:
+        print(f"Drip FAILED for {entry.file}: {exc}", flush=True)
+        notify("oneshot drip failed", f"{entry.file}: {exc}")
+        return 1
+
     record.update({
         "day": entry.capture_date,
         "winner": entry.file,
@@ -233,11 +306,15 @@ def cmd_setup_scheduler(args) -> int:
     if not template.exists():
         raise SystemExit(f"missing template: {template}")
 
+    if not 0 <= args.hour <= 23:
+        raise SystemExit(f"--hour must be 0-23, got {args.hour}")
+
     photos = str(Path(args.folder).expanduser())
     text = (template.read_text()
             .replace("__PYTHON__", sys.executable)
             .replace("__REPO__", str(repo))
             .replace("__PHOTOS_DIR__", photos)
+            .replace("__SCHEDULE__", render_schedule(args.hour))
             .replace("__HOUR__", str(args.hour)))
 
     dest = Path.home() / "Library" / "LaunchAgents" / "com.oneshot.drip.plist"
@@ -249,8 +326,9 @@ def cmd_setup_scheduler(args) -> int:
     r = subprocess.run(["launchctl", "load", "-w", str(dest)], capture_output=True, text=True)
     if r.returncode != 0:
         raise SystemExit(f"launchctl load failed: {r.stderr.strip()}")
+    slots = ", ".join(f"{h:02d}:{m:02d}" for h, m in schedule_entries(args.hour))
     print(f"Installed. Posts one queued photo daily at {args.hour}:00 (or next wake). "
-          f"Log: {photos}/.drip.log")
+          f"Retry slots: {slots}. Log: {photos}/.drip.log")
     print(f"Turn it off with: launchctl unload {dest}")
     return 0
 

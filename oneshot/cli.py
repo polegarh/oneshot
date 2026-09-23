@@ -255,9 +255,14 @@ def cmd_post(args) -> int:
     log = PostedLog(folder)
     prior = log.posted_for_day(day)
     if prior and not args.force:
+        # "media None" is the least helpful thing to say in the one message a
+        # human reads while deciding whether to post that day again.
+        detail = ("outcome unknown, check the account first"
+                  if prior.get("outcome_unknown")
+                  else f"media {prior.get('media_id')}")
         raise SystemExit(
-            f"already posted the {day} photo ({prior.get('winner')}, media "
-            f"{prior.get('media_id')}). Use --force to re-post that day."
+            f"already posted the {day} photo ({prior.get('winner')}, {detail}). "
+            f"Use --force to re-post that day."
         )
 
     if not args.yes and not _confirm(v, winner_path):

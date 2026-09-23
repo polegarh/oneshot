@@ -1,3 +1,4 @@
+import json
 """The drip end to end: preflight prepares, post-next reuses, expiry rebuilds."""
 import time
 from datetime import datetime, timedelta, timezone
@@ -287,3 +288,54 @@ def test_group_canvas_matches_what_the_group_render_produces(tmp_path):
     svc = ImageService()
     rendered = svc.for_instagram_group([land, port])
     assert svc.group_canvas([land, port]) == Image.open(io.BytesIO(rendered[0])).size
+
+
+# --- outcome_unknown is a new state in the posted log; every reader must take it ---
+
+UNCERTAIN = {
+    "day": "2026-08-02", "winner": "A.JPG", "files": ["A.JPG", "B.JPG"],
+    "caption": "c", "posted_at": "2026-08-02T21:00:00+00:00",
+    "source": "drip", "media_id": None, "outcome_unknown": "connection reset",
+}
+
+
+def test_every_posted_log_reader_handles_a_null_media_id(tmp_path):
+    """A null in a record works until something iterates it. These are all the
+    somethings."""
+    log = PostedLog(tmp_path)
+    log.append(dict(UNCERTAIN))
+
+    assert log.winners() == {"A.JPG", "B.JPG"}          # blocks re-queueing every frame
+    assert log.last_posted_at() is not None             # counts toward the 12h spacing gate
+    assert log.posted_for_day("2026-08-02")["winner"] == "A.JPG"
+    assert log.posted_on(datetime(2026, 8, 2, 21, 0, tzinfo=timezone.utc)
+                         .astimezone().date())["winner"] == "A.JPG"
+
+
+def test_an_uncertain_post_blocks_the_drip_gate_for_that_day(tmp_path):
+    PostedLog(tmp_path).append(dict(
+        UNCERTAIN, posted_at=datetime.now(timezone.utc).isoformat()))
+    ok, why = cli.drip_gate(tmp_path, datetime.now().astimezone())
+    assert ok is False and "already posted today" in why
+
+
+def test_an_uncertain_post_is_not_offered_to_the_queue_again(tmp_path):
+    make_jpeg(tmp_path / "A.JPG", capture=datetime(2026, 8, 2))
+    make_jpeg(tmp_path / "B.JPG", capture=datetime(2026, 8, 2))
+    Queue(tmp_path).enqueue([{"file": "A.JPG", "score": 9, "caption": "a", "set": "s"},
+                             {"file": "B.JPG", "score": 8.5, "caption": "b", "set": "s"}])
+    log = PostedLog(tmp_path)
+    log.append(dict(UNCERTAIN))
+    assert Queue(tmp_path).next_unposted(log.winners()) is None
+
+
+def test_manual_post_says_the_outcome_was_unknown_not_media_none(tmp_path):
+    """The one message a human reads when deciding to re-post a day."""
+    make_jpeg(tmp_path / "A.JPG", capture=datetime(2026, 8, 2))
+    PostedLog(tmp_path).append(dict(UNCERTAIN))
+    (tmp_path / "verdict.json").write_text(
+        json.dumps({"winner": "A.JPG", "caption": "c", "queue": []}))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["post", str(tmp_path)])
+    assert "outcome unknown" in str(exc.value)
+    assert "media None" not in str(exc.value)

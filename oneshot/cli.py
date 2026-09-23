@@ -126,6 +126,18 @@ def _publish(images: ImageService, winner_path: Path, caption: str, env_path: st
     return pub.publish(image, caption)
 
 
+def _announce_shape(images: ImageService, queue: Queue, entry) -> None:
+    """Say which frame set the carousel's shape, and therefore every frame's.
+
+    The cover is whichever frame the ranker scored highest, so the ranker's score
+    now decides the shape of the whole post — a coupling between two systems that
+    used to be independent. Someone wondering why a post came out wide should find
+    the answer in the log, not by reverse-engineering the ranker."""
+    w, h = images.group_canvas(queue.dir / entry.file)
+    print(f"Cover {entry.file} (score {entry.score}) sets the carousel canvas to "
+          f"{w}x{h}px; all {len(entry.files)} frames are rendered to that shape.")
+
+
 def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,
                    env_path: str) -> dict:
     """Publish one queued post, single or carousel.
@@ -140,6 +152,7 @@ def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,
     if not entry.is_carousel:
         return _publish(images, paths[0], entry.post_caption, env_path)
 
+    _announce_shape(images, queue, entry)
     pub = _publisher(env_path)
     stage = ContainerStage(folder)
     staged = stage.load(entry.file, entry.files)
@@ -353,10 +366,12 @@ def cmd_preflight(args) -> int:
         if not path.exists():
             raise SystemExit(f"queued file missing from queue/: {path}")
 
+    svc = ImageService()
+    _announce_shape(svc, queue, entry)
     try:
         with watchdog(PREFLIGHT_TIMEOUT_SECONDS):
             pub = _publisher(args.env)
-            images = ImageService().for_instagram_group(paths)
+            images = svc.for_instagram_group(paths)
             items = pub.prepare_items(images, entry.files)
             for item in items:
                 print(f"  {item['file']}: container {item['container_id']} via {item['host']}")

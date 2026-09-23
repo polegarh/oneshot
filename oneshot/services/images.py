@@ -158,6 +158,14 @@ class ImageService:
             for img in loaded
         ]
 
+    def group_canvas(self, cover: Path, border: bool = True) -> tuple[int, int]:
+        """The canvas every frame of a carousel will be rendered onto: the cover's
+        own box. Exposed so the runner can say out loud which frame decided the
+        shape of the post — and since the cover is whichever frame the ranker
+        scored highest, the ranker's score is what picks that shape."""
+        img = _to_srgb(ImageOps.exif_transpose(Image.open(cover)))
+        return self._canvas_box(img, self.border_frac if border else 0.0)
+
     def _canvas_box(self, img: Image.Image, border_frac: float) -> tuple[int, int]:
         """The canvas this photo would get as a single post. Taking the shared
         carousel canvas from the cover's own box — rather than recomputing one

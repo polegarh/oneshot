@@ -155,3 +155,23 @@ def test_drip_budget_clears_a_rebuild_but_stays_inside_the_retry_slot():
     first_retry_minutes = cli.RETRY_OFFSETS[1][0] * 60 + cli.RETRY_OFFSETS[1][1]
     assert cli.DRIP_TIMEOUT_SECONDS < first_retry_minutes * 60
     assert cli.DRIP_TIMEOUT_SECONDS >= 660        # 10 items x 60s polling, plus the parent
+
+
+def test_the_log_says_which_frame_set_the_shape(tmp_path, carousel, capsys):
+    """The cover is the highest-scoring frame, so the ranker's score decides the
+    shape of the whole post. That coupling has to be visible at runtime."""
+    cli.main(["post-next", str(tmp_path), "--force"])
+    out = capsys.readouterr().out
+    assert "Cover A.JPG" in out and "score 9" in out
+    assert "sets the carousel canvas" in out and "2 frames" in out
+
+
+def test_group_canvas_matches_what_the_group_render_produces(tmp_path):
+    import io
+
+    from PIL import Image
+    cover = make_jpeg(tmp_path / "C.JPG", size=(4000, 3000))
+    other = make_jpeg(tmp_path / "D.JPG", size=(3000, 4000))
+    svc = ImageService()
+    rendered = svc.for_instagram_group([cover, other])
+    assert svc.group_canvas(cover) == Image.open(io.BytesIO(rendered[0])).size

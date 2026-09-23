@@ -129,6 +129,25 @@ The token auto-refreshes past 30 days and caches in `~/.oneshot/ig_token.json`.
   it alongside the drip. Instagram expires containers after 24h; the drip asks
   Instagram whether each one is still good and rebuilds any that aged out, so a
   stale container costs a slower post, never a broken one.
+- **Uploaded copies are deleted after the post.** Instagram fetches the image by
+  URL, so every post puts a full-resolution frame on a free public host first.
+  Those copies are now taken down as soon as the attempt ends, on every path
+  including the one where the outcome is unknown. Two caveats worth knowing:
+  **catbox cannot be deleted anonymously** — its API takes an account userhash,
+  not a per-file token, so without `CATBOX_USERHASH` a catbox upload is a public
+  copy you cannot recall, kept until two years after its last view. And **0x0.st
+  keeps files for 30 days** unless told otherwise, so oneshot sends an explicit
+  expiry as a backstop for a delete that fails. uguu, tmpfiles and imgbb expire
+  on their own within hours.
+- **"May already be live" is remembered in memory, not on disk.** When a post
+  fails at or after the publish call, the run records an `outcome_unknown` entry
+  and stops rather than retrying. That protection lives in a flag on the running
+  publisher: it is what stops a retry *within* a run, and it cannot survive the
+  process. If oneshot is killed between Instagram accepting a post and the log
+  line being written — `kill -9`, a panic, the machine losing power — nothing on
+  disk records the attempt, and the next run will offer that photo again. The
+  posted log is the durable half and it is written first for exactly this reason;
+  the window is the gap between the publish call returning and that write.
 
 ## Configuration
 

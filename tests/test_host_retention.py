@@ -326,3 +326,18 @@ def test_a_discarded_stage_is_adopted_before_it_is_cleared(tmp_path, queued):
         tuple(sorted({"host": "0x0.st", "url": "u0", "token": "T"}.items())),
         tuple(sorted({"host": "0x0.st", "url": "u1", "token": "T"}.items())),
     }
+
+
+def test_the_userhash_reaches_the_publisher_from_the_env_file(tmp_path, monkeypatch):
+    """A one-line pass-through, tested because getting it wrong is invisible:
+    a misspelt key means catbox silently keeps uploading anonymously, which is
+    the exact state this change exists to end, and nothing would look wrong."""
+    env = tmp_path / ".env"
+    env.write_text("IG_USER_ID=1\nIG_ACCESS_TOKEN=T\nCATBOX_USERHASH=UH\n")
+    monkeypatch.setattr(publish, "build_session", lambda *a, **k: RecordingHTTP(None))
+    monkeypatch.setattr(publish.TokenStore, "refresh_if_stale", lambda self, tok, http: tok)
+    monkeypatch.setattr(publish.TokenStore, "load",
+                        lambda self, bootstrap, now=None: publish.Token(bootstrap, datetime.now()))
+
+    pub = cli._publisher(str(env))
+    assert pub.catbox_userhash == "UH"

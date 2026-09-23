@@ -313,6 +313,17 @@ class InstagramPublisher:
         # the life of one publishing attempt. Resetting it per call would mean a
         # second call on the same publisher could clear the record that the FIRST
         # one already put a post on the account. Only publish_attempt resets it.
+        #
+        # IN MEMORY, AND ONLY IN MEMORY. This protects within one process. It is
+        # not a crash-safe record that a post went out: kill -9 between the
+        # media_publish call returning and cli.record_uncertain writing its log
+        # line leaves nothing on disk saying the attempt happened, and the next
+        # run offers the same photo again. The posted log is the durable half,
+        # which is why record_uncertain writes it before doing anything else.
+        # Closing the rest would mean writing an intent record BEFORE the publish
+        # call and reconciling it on the next run — a bigger change than this
+        # account needs, but the reason it is not done should be a choice on
+        # record rather than an oversight.
         self.publish_attempted = False
 
     def arm(self) -> None:

@@ -496,6 +496,14 @@ def _calls_of(module, name):
     return found
 
 
+# The latch whitelist in tests/test_carousel_publish.py is permissive about WHERE
+# publish_attempted may be assigned, and is only safe to be because WHAT VALUE is
+# assigned is covered behaviourally by the tests beside it in that file. The two
+# halves are one check; weakening either silently unsafes the other. The note is
+# written in both files, naming the other, because the dependency is between
+# files and nothing in either one would otherwise show it.
+
+
 def test_a_publisher_can_only_be_obtained_inside_the_boundary():
     """The claim the whole design rests on: nothing that can publish runs outside
     publish_attempt. Only publish and publish_carousel can publish, both are
@@ -514,8 +522,36 @@ def test_a_publisher_can_only_be_obtained_inside_the_boundary():
 
 def test_a_publisher_is_constructed_in_exactly_one_place():
     """The other link in the chain. A second construction site would let a caller
-    skip _publisher entirely, which is the residual gap this closes."""
-    import oneshot.services.publish as pubsrc
-    extra = set(_calls_of(cli, "InstagramPublisher")) - {"_publisher"}
-    assert not extra, f"extra publisher construction sites in cli: {extra}"
-    assert not _calls_of(pubsrc, "InstagramPublisher"), "the publisher builds itself"
+    skip _publisher entirely, which is the residual gap this closes.
+
+    Scans EVERY module in the package, not just cli and publish. Checking the two
+    modules that happen to mention InstagramPublisher today makes the check a
+    description of the current import graph rather than a rule: a new module —
+    a scheduler, a retry helper, a second entry point — is exactly where someone
+    would build their own publisher, and it is the one place the old version of
+    this test could not look.
+
+    What this CANNOT see is a publisher built outside the repo entirely. Nothing
+    static can. That case is closed at runtime instead, by arming: see
+    test_an_unarmed_publisher_refuses_to_publish in tests/test_host_retention.py."""
+    import importlib
+    import pkgutil
+
+    import oneshot
+
+    offenders = {}
+    for mod in pkgutil.walk_packages(oneshot.__path__, prefix="oneshot."):
+        module = importlib.import_module(mod.name)
+        allowed = {"_publisher"} if module is cli else set()
+        try:
+            extra = set(_calls_of(module, "InstagramPublisher")) - allowed
+        except (OSError, TypeError):
+            continue                       # no source to read; nothing to check
+        if extra:
+            offenders[mod.name] = extra
+
+    assert not offenders, (
+        f"publisher construction sites outside cli._publisher: {offenders}; "
+        "code that builds its own publisher can publish without the boundary "
+        "classifying the outcome"
+    )

@@ -11,3 +11,4 @@ __pycache__/
 verdict.json
 .posted.json
 *.egg-info/
+.gstack/

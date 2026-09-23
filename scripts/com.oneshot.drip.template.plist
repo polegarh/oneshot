@@ -25,16 +25,20 @@
     <dict>
         <key>ONESHOT_PHOTOS_DIR</key>
         <string>__PHOTOS_DIR__</string>
+        <!-- Without this Python block-buffers stdout to the log file, so a run
+             that hangs never writes the line saying what it was doing. -->
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
     </dict>
 
-    <!-- Scheduled daily at __HOUR__:00. A sleeping Mac runs it on the next wake. -->
+    <!-- __HOUR__:00 plus evening retries: a transient network failure or a
+         missed slot no longer costs the whole day. The once-per-day gate in
+         drip_gate makes every retry a no-op once the photo is up. A sleeping
+         Mac runs the missed slot on the next wake. -->
     <key>StartCalendarInterval</key>
-    <dict>
-        <key>Hour</key>
-        <integer>__HOUR__</integer>
-        <key>Minute</key>
-        <integer>0</integer>
-    </dict>
+    <array>
+__SCHEDULE__
+    </array>
 
     <key>RunAtLoad</key>
     <false/>

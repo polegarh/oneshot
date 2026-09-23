@@ -98,6 +98,19 @@ resolves that tension explicitly rather than pretending it away.
   webhook-to-storage receiver.
 - **V3:** Deleting files actually frees the 2 GB quota (else empty trash via API).
 
+## Amendment (2026-09-22): carousel posts
+
+Decision 3 above says the Instagram publish code in `publish.py` carries over
+**unchanged**. That is no longer true, and this ADR would be silently wrong
+without saying so. Carousel support adds a per-item container seam, a parent
+`media_type=CAROUSEL` container and a preflight stage to `publish.py`, and
+`ImageService` gains a shared-canvas render. The publish *flow* — public image
+URL, container, poll to FINISHED, `media_publish` — is unchanged, and single
+posts are byte-for-byte what they were; what changed is that a post can now be
+more than one frame. Nothing in this ADR's ingest or scheduling design is
+affected, but the "carries over unchanged" claim should be read as "carries over,
+extended".
+
 ## Open decisions to confirm
 
 - **D1 — Approval model:** Mode A (approve daily) or Mode B (fully auto-post)?

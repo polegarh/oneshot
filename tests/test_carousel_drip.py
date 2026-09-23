@@ -30,7 +30,7 @@ class FakeIG:
         self.caption = None
         self.armed = False
         self.uploads = []                  # delete handles this attempt still owes
-        self.released = None               # what release() was given to clean up
+        self.released = []                 # everything release() has taken down
 
     def arm(self):
         self.armed = True
@@ -47,8 +47,9 @@ class FakeIG:
                 self.uploads.remove(handle)
 
     def release(self):
-        self.released, self.uploads = list(self.uploads), []
-        return len(self.released)
+        pending, self.uploads = self.uploads, []
+        self.released += pending           # cumulative: there can be more than one boundary
+        return len(pending)
 
     @property
     def published_with_staged(self):
@@ -130,7 +131,7 @@ def carousel(tmp_path, monkeypatch):
 
 def test_preflight_builds_and_records_the_containers(tmp_path, carousel):
     assert cli.main(["preflight", str(tmp_path)]) == 0
-    staged = ContainerStage(tmp_path).load("A.JPG", ["A.JPG", "B.JPG"])
+    staged = ContainerStage(tmp_path).load("A.JPG", ["A.JPG", "B.JPG"], FakeIG())
     assert [i["file"] for i in staged] == ["A.JPG", "B.JPG"]
     assert carousel.prepared == 1
 
@@ -176,7 +177,7 @@ def test_post_next_ignores_a_stage_that_aged_out(tmp_path, carousel):
     cli.main(["preflight", str(tmp_path)])
     stale = datetime.now(timezone.utc) - timedelta(hours=pubmod.STAGE_SAFE_TTL_HOURS + 1)
     stage = ContainerStage(tmp_path)
-    items = stage.load("A.JPG", ["A.JPG", "B.JPG"])
+    items = stage.load("A.JPG", ["A.JPG", "B.JPG"], FakeIG())
     stage.save("A.JPG", ["A.JPG", "B.JPG"], items, FakeIG(), now=stale)
     assert cli.main(["post-next", str(tmp_path), "--force"]) == 0
     assert carousel.published_with_staged is None
@@ -227,7 +228,7 @@ def test_an_uncertain_post_is_recorded_so_the_owner_can_check(tmp_path, carousel
     assert "outcome_unknown" in rec
     assert rec["files"] == ["A.JPG", "B.JPG"]
     assert Queue(tmp_path).load() == []                    # retired, not left to fire again
-    assert ContainerStage(tmp_path).load("A.JPG", ["A.JPG", "B.JPG"]) is None
+    assert ContainerStage(tmp_path).load("A.JPG", ["A.JPG", "B.JPG"], FakeIG()) is None
 
 
 def test_a_failure_before_publishing_leaves_the_post_queued_to_try_again(tmp_path, carousel):
@@ -289,7 +290,7 @@ def test_the_real_watchdog_does_not_trigger_a_rebuild(tmp_path, carousel, monkey
 def test_a_published_carousel_clears_its_stage(tmp_path, carousel):
     cli.main(["preflight", str(tmp_path)])
     cli.main(["post-next", str(tmp_path), "--force"])
-    assert ContainerStage(tmp_path).load("A.JPG", ["A.JPG", "B.JPG"]) is None
+    assert ContainerStage(tmp_path).load("A.JPG", ["A.JPG", "B.JPG"], FakeIG()) is None
 
 
 def test_a_published_carousel_logs_every_frame_and_empties_the_queue(tmp_path, carousel):

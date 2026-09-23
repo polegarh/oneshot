@@ -159,7 +159,7 @@ ITEMS = [{"container_id": "C1", "image_url": "u", "host": "uguu", "file": "A.JPG
 def test_stage_roundtrips(tmp_path):
     s = _stage(tmp_path)
     s.save("A.JPG", ["A.JPG"], ITEMS, _SINK, now=NOW)
-    assert s.load("A.JPG", ["A.JPG"], now=NOW) == ITEMS
+    assert s.load("A.JPG", ["A.JPG"], _SINK, now=NOW) == ITEMS
 
 
 def test_stage_is_refused_once_it_is_too_old_to_trust(tmp_path):
@@ -167,8 +167,8 @@ def test_stage_is_refused_once_it_is_too_old_to_trust(tmp_path):
     s.save("A.JPG", ["A.JPG"], ITEMS, _SINK, now=NOW)
     fresh = NOW + timedelta(hours=publish.STAGE_SAFE_TTL_HOURS - 1)
     stale = NOW + timedelta(hours=publish.STAGE_SAFE_TTL_HOURS)
-    assert s.load("A.JPG", ["A.JPG"], now=fresh) == ITEMS
-    assert s.load("A.JPG", ["A.JPG"], now=stale) is None
+    assert s.load("A.JPG", ["A.JPG"], _SINK, now=fresh) == ITEMS
+    assert s.load("A.JPG", ["A.JPG"], _SINK, now=stale) is None
 
 
 def test_stage_safety_margin_sits_inside_metas_expiry():
@@ -178,22 +178,22 @@ def test_stage_safety_margin_sits_inside_metas_expiry():
 def test_stage_is_refused_when_the_post_changed(tmp_path):
     s = _stage(tmp_path)
     s.save("A.JPG", ["A.JPG", "B.JPG"], ITEMS, _SINK, now=NOW)
-    assert s.load("A.JPG", ["A.JPG", "C.JPG"], now=NOW) is None
+    assert s.load("A.JPG", ["A.JPG", "C.JPG"], _SINK, now=NOW) is None
 
 
 def test_stage_clear_and_missing_reads_are_quiet(tmp_path):
     s = _stage(tmp_path)
-    assert s.load("NOPE.JPG", ["NOPE.JPG"], now=NOW) is None
+    assert s.load("NOPE.JPG", ["NOPE.JPG"], _SINK, now=NOW) is None
     s.save("A.JPG", ["A.JPG"], ITEMS, _SINK, now=NOW)
     s.clear("A.JPG", _SINK)
-    assert s.load("A.JPG", ["A.JPG"], now=NOW) is None
+    assert s.load("A.JPG", ["A.JPG"], _SINK, now=NOW) is None
 
 
 def test_stage_survives_a_corrupt_file(tmp_path):
     s = _stage(tmp_path)
     s.path.parent.mkdir(parents=True, exist_ok=True)
     s.path.write_text("{not json")
-    assert s.load("A.JPG", ["A.JPG"], now=NOW) is None
+    assert s.load("A.JPG", ["A.JPG"], _SINK, now=NOW) is None
 
 
 # --- the one line the whole blocker fix rests on ---------------------------

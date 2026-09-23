@@ -143,8 +143,23 @@ class DeleteHandle(dict):
     exception there would trade a leak for the bug #2 exists to stop."""
 
     REDACTED = "\u2026redacted\u2026"
+    # Every name a secret has ever been stored under here. The pre-DeleteHandle
+    # build wrote the 0x0.st token as "token" and the catbox userhash as
+    # "userhash", so a stage left by that build reads back with the secret as an
+    # ordinary visible field.
+    SECRET_KEYS = ("secret", "token", "userhash")
 
     def __init__(self, host: str, secret: str | None = None, **fields):
+        # Absorbed, not filtered out by the caller, and absorbed HERE rather than
+        # in restore(). restore() excluding a list of names is an assertion about
+        # what callers pass; doing it in the constructor means no DeleteHandle can
+        # exist with a secret among its visible fields, whoever built it and
+        # whenever the row was written. A host adapter added later that passes its
+        # token as a field is covered without anyone remembering this.
+        for key in self.SECRET_KEYS:
+            if key in fields:
+                found = fields.pop(key)
+                secret = found if secret is None else secret
         super().__init__(host=host, **fields)
         self._secret = secret
 
@@ -159,11 +174,18 @@ class DeleteHandle(dict):
 
     @classmethod
     def restore(cls, stored: dict | None) -> "DeleteHandle | None":
-        """Rebuild a handle read back off the stage."""
+        """Rebuild a handle read back off the stage, whatever wrote it.
+
+        A row from the previous build carries its secret as "token" or
+        "userhash". The constructor absorbs those, so such a row comes back as a
+        handle that redacts and that can actually delete — rather than one whose
+        repr prints "secret=…redacted…" beside the live token it is still
+        carrying in plain sight, and whose delete posts token=None, fails, and
+        reports success."""
         if not stored:
             return None
-        fields = {k: v for k, v in stored.items() if k not in ("host", "secret")}
-        return cls(stored.get("host"), stored.get("secret"), **fields)
+        rest = {k: v for k, v in stored.items() if k != "host"}
+        return cls(stored.get("host"), **rest)
 
     def __repr__(self) -> str:
         shown = ", ".join(f"{k}={v!r}" for k, v in self.items())
@@ -184,7 +206,14 @@ class Upload:
 
     url: str
     host: str
-    delete: dict | None = None
+    delete: "DeleteHandle | None" = None
+
+    def __post_init__(self):
+        # A host adapter returning a plain dict would sail through adopt() and
+        # release(), then fail inside delete_upload on the missing .secret, be
+        # swallowed, and report "nothing to delete". Caught where it is written.
+        if self.delete is not None and not isinstance(self.delete, DeleteHandle):
+            raise TypeError(f"{self.host}: a delete handle must be a DeleteHandle")
 
 
 def _uguu(data: bytes, http, filename: str) -> Upload | None:
@@ -590,18 +619,6 @@ class InstagramPublisher:
             return None
 
 
-class AlreadyReleased:
-    """An adopter for the one case where there is nothing left to inherit.
-
-    cli.record_uncertain clears the stage AFTER the boundary has released every
-    upload the attempt held, so the handles in that record are already spent.
-    This says so out loud instead of letting a bare clear() mean it by omission —
-    which is exactly how three of the four discard paths went wrong."""
-
-    def adopt(self, items) -> None:
-        return None
-
-
 class ContainerStage:
     """Item containers built ahead of the drip window and remembered on disk.
 
@@ -705,25 +722,35 @@ class ContainerStage:
             self._write(data)
         return displaced
 
-    def load(self, cover: str, files: list[str], now: datetime | None = None,
+    def load(self, cover: str, files: list[str], into, now: datetime | None = None,
              ttl_hours: float = STAGE_SAFE_TTL_HOURS) -> list[dict] | None:
         """Staged containers for this post, or None if there is nothing to trust.
 
         Rejects a stage that is too old to rely on, and one built for a different
-        set of frames — an edited queue entry must not publish yesterday's photos."""
+        set of frames — an edited queue entry must not publish yesterday's photos.
+
+        `into` is required for the same reason clear() requires it, and this is
+        the path that proved the point. REFUSING A RECORD IS ALSO ABANDONING IT:
+        the containers are past using, the images behind them are not, and a
+        refusal used to hand back None without mentioning that anything had been
+        left. The caller then rebuilt, published, and cleared a record it had
+        never seen the inside of."""
         rec = self._all().get(cover)
         if not rec:
             return None
-        if list(rec.get("files") or []) != list(files):
-            return None
-        try:
-            created = datetime.fromisoformat(rec["created_at"])
-        except (KeyError, ValueError):
-            return None
-        if created.tzinfo is None:
-            created = created.replace(tzinfo=timezone.utc)
-        age_h = ((now or datetime.now(timezone.utc)) - created).total_seconds() / 3600
-        if age_h >= ttl_hours:
-            return None
         items = self._rehydrate(rec.get("items"))
-        return items if items and all(i.get("container_id") for i in items) else None
+        usable = (list(rec.get("files") or []) == list(files)
+                  and bool(items) and all(i.get("container_id") for i in items))
+        if usable:
+            try:
+                created = datetime.fromisoformat(rec["created_at"])
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
+                age_h = ((now or datetime.now(timezone.utc)) - created).total_seconds() / 3600
+                usable = age_h < ttl_hours
+            except (KeyError, ValueError):
+                usable = False
+        if usable:
+            return items
+        into.adopt(items)
+        return None

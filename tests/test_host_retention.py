@@ -408,11 +408,11 @@ def test_a_handle_carries_no_secret_into_json():
 def test_the_secret_survives_a_round_trip_through_the_stage(tmp_path):
     """Redaction must not cost the thing its whole purpose. The stage is the one
     writer that reveals a handle, and what it reads back can still delete."""
-    from oneshot.services.publish import AlreadyReleased, ContainerStage
+    from oneshot.services.publish import ContainerStage
 
     stage = ContainerStage(tmp_path)
     handle = DeleteHandle("catbox", "USERHASH", file="a.jpg")
-    stage.save("A.JPG", ["A.JPG"], [{"container_id": "C0", "delete": handle}], AlreadyReleased())
+    stage.save("A.JPG", ["A.JPG"], [{"container_id": "C0", "delete": handle}], _Discard())
 
     assert "USERHASH" in stage.path.read_text(), "the stage is where the secret lives"
     assert oct(stage.path.stat().st_mode)[-3:] == "600", (
@@ -421,7 +421,7 @@ def test_the_secret_survives_a_round_trip_through_the_stage(tmp_path):
         "app does not inherit the launching shell's umask"
     )
 
-    back = stage.load("A.JPG", ["A.JPG"])
+    back = stage.load("A.JPG", ["A.JPG"], _Discard())
     assert back[0]["delete"].secret == "USERHASH"
     http = RecordingHTTP(lambda url, data: Resp(text="ok"))
     assert publish.delete_upload(back[0]["delete"], http) is True
@@ -455,13 +455,20 @@ def test_destroying_a_stage_record_requires_naming_who_inherits_it():
         )
 
 
+class _Discard:
+    """An adopter for a test that is not asserting on what gets adopted."""
+
+    def adopt(self, items):
+        return None
+
+
 def _stage_with_uploads(tmp_path, files=("A.JPG", "B.JPG"), when=None):
     from oneshot.services.publish import ContainerStage
     stage = ContainerStage(tmp_path)
     items = [{"container_id": f"C{i}", "image_url": f"u{i}", "host": "0x0.st", "file": f,
               "delete": DeleteHandle("0x0.st", "T", url=f"u{i}")}
              for i, f in enumerate(files)]
-    stage.save(files[0], list(files), items, publish.AlreadyReleased(),
+    stage.save(files[0], list(files), items, _Discard(),
                **({"now": when} if when else {}))
     return stage
 
@@ -497,3 +504,70 @@ def test_preflight_force_over_a_live_stage_deletes_what_it_replaces(tmp_path, qu
                                DeleteHandle("0x0.st", "T", url="u1")], (
         "the containers the rebuild displaced still had images behind them"
     )
+
+
+# --------------------------------------------------------------------------
+# The read/refuse side: a rule is only worth what its worst input does
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("stored,expect_public", [
+    ({"host": "0x0.st", "url": "https://0x0.st/a.jpg", "token": "LIVE"},
+     {"host": "0x0.st", "url": "https://0x0.st/a.jpg"}),
+    ({"host": "catbox", "file": "a.jpg", "userhash": "LIVE"},
+     {"host": "catbox", "file": "a.jpg"}),
+])
+def test_a_row_from_the_previous_build_is_absorbed_not_carried(stored, expect_public):
+    """The build before DeleteHandle wrote the secret as "token" or "userhash".
+    Read back by a restore() that excluded only host and secret, such a row came
+    out with the secret as an ordinary visible field and _secret=None — so its
+    repr printed "redacted" beside the live token it was still carrying, and its
+    delete posted token=None, failed, and reported success.
+
+    Absorbed in the constructor rather than filtered in restore(), so this holds
+    for a row written by any build and for a host adapter added later."""
+    h = DeleteHandle.restore(stored)
+    assert dict(h) == expect_public
+    assert h.secret == "LIVE"
+    assert "LIVE" not in repr(h)
+
+    http = RecordingHTTP(lambda url, data: Resp(text="ok"))
+    assert publish.delete_upload(h, http) is True
+    sent = http.posts[0]["data"]
+    assert "LIVE" in sent.values(), f"the delete must carry the real secret, sent {sent}"
+
+
+def test_a_host_adapter_cannot_hand_back_a_bare_dict():
+    """A plain dict would pass adopt() and release(), then fail inside
+    delete_upload on the missing .secret, be swallowed, and report nothing to
+    delete. Caught where it is written instead of where it stops working."""
+    with pytest.raises(TypeError, match="DeleteHandle"):
+        publish.Upload("https://x/a.jpg", "newhost", {"host": "newhost", "token": "T"})
+
+
+def test_refusing_a_staged_record_is_also_abandoning_it(tmp_path, queued):
+    """The fifth discard path, and the one that showed the rule was asserted
+    rather than enforced. load() refuses an aged record and hands back None; the
+    publish then fails at or after media_publish, so the success path's trailing
+    clear never runs and record_uncertain destroys the record. Before, both
+    sides claimed someone else had the handles: load() said nothing at all, and
+    record_uncertain passed an adopter that claimed they were already spent."""
+    from datetime import timedelta, timezone
+    old = datetime.now(timezone.utc) - timedelta(hours=publish.STAGE_SAFE_TTL_HOURS + 1)
+    _stage_with_uploads(tmp_path, ("A.JPG", "B.JPG"), when=old)
+    queued.fail_after_publish = True
+
+    assert cli.main(["post-next", str(tmp_path), "--force"]) == 1
+    released = {h["url"] for h in queued.released}
+    assert {"u0", "u1"} <= released, (
+        f"the refused record's uploads were orphaned; released {released}"
+    )
+
+
+def test_a_stage_the_preflight_leaves_fresh_is_not_deleted(tmp_path, queued):
+    """The other half of the same rule. A record that load() ACCEPTS is not
+    abandoned, and a cleanup that cannot tell the two apart would delete the
+    images the next run is about to publish."""
+    cli.main(["preflight", str(tmp_path)])
+    queued.released = []
+    assert cli.main(["preflight", str(tmp_path)]) == 0     # fresh: a no-op
+    assert queued.released == [], "a fresh stage must keep its uploads"

@@ -12,8 +12,7 @@ from .config import load_env, photos_dir
 from .models import MAX_CAROUSEL_ITEMS, IGConfig, Verdict
 from .services.publish import CONTAINER_TTL_HOURS, PublishAttempted
 from .services import (
-    AlreadyReleased, ContainerStage, ImageService, InstagramPublisher, PostedLog, Queue,
-    TokenStore,
+    ContainerStage, ImageService, InstagramPublisher, PostedLog, Queue, TokenStore,
     build_session, capture_time, prep,
 )
 
@@ -166,7 +165,7 @@ def _publish(images: ImageService, winner_path: Path, caption: str, env_path: st
 
 
 def record_uncertain(folder: Path, exc: Exception, *, day, winner, files,
-                     caption, source) -> None:
+                     caption, source, env_path: str | None = None) -> None:
     """Retire a post whose outcome we cannot determine.
 
     Instagram may have it and there is no way to ask. Logging it as published is
@@ -188,8 +187,16 @@ def record_uncertain(folder: Path, exc: Exception, *, day, winner, files,
         "media_id": None,
         "outcome_unknown": str(exc),
     })
+    # A REAL adopter, not a claim that there is nothing to adopt. This passed
+    # AlreadyReleased(), which is true only when the attempt adopted the stage —
+    # and it did not when stage.load() had refused the record, because then the
+    # attempt never saw it. So the fifth discard path destroyed live handles
+    # while asserting they were spent. A second boundary costs one publisher and
+    # deletes whatever is actually there; publish_attempted stays False, so
+    # nothing here can change how the post was classified.
     try:
-        ContainerStage(folder).clear(winner, AlreadyReleased())
+        with publish_attempt(env_path or ".env") as cleanup:
+            ContainerStage(folder).clear(winner, cleanup)
     except Exception as clear_exc:
         print(f"  (could not clear the preflight stage: {clear_exc})", flush=True)
     print(f"UNCERTAIN for {winner}: {exc}. It may have published — not retrying. "
@@ -227,7 +234,7 @@ def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,
     _announce_shape(images, queue, entry)
     stage = ContainerStage(folder)
     with publish_attempt(env_path) as pub:
-        staged = stage.load(entry.file, entry.files)
+        staged = stage.load(entry.file, entry.files, pub)
         if staged and not pub.staged_still_usable(staged):
             print("Preflight containers are no longer usable — rebuilding.")
             stage.clear(entry.file, pub)     # expired containers, but the images are still up
@@ -331,7 +338,7 @@ def cmd_post(args) -> int:
     try:
         record = _publish(ImageService(), winner_path, v.caption, args.env)
     except PublishAttempted as exc:
-        record_uncertain(folder, exc, day=day, winner=v.winner, files=[v.winner],
+        record_uncertain(folder, exc, env_path=args.env, day=day, winner=v.winner, files=[v.winner],
                          caption=v.caption, source="manual")
         return 1
     record.update({
@@ -412,7 +419,7 @@ def cmd_post_next(args) -> int:
         with watchdog(DRIP_TIMEOUT_SECONDS):
             record = _publish_entry(ImageService(), queue, entry, folder, args.env)
     except PublishAttempted as exc:
-        record_uncertain(folder, exc, day=entry.capture_date, winner=entry.file,
+        record_uncertain(folder, exc, env_path=args.env, day=entry.capture_date, winner=entry.file,
                          files=entry.files, caption=entry.post_caption, source="drip")
         queue.mark_posted(entry)
         return 1
@@ -455,19 +462,22 @@ def cmd_preflight(args) -> int:
         return 0
 
     stage = ContainerStage(folder)
-    if stage.load(entry.file, entry.files) and not args.force:
-        print(f"{entry.file}: containers already prepared and still fresh.")
-        return 0
-
     paths = [queue.dir / f for f in entry.files]
     for path in paths:
         if not path.exists():
             raise SystemExit(f"queued file missing from queue/: {path}")
 
     svc = ImageService()
-    _announce_shape(svc, queue, entry)
     try:
+        # The freshness check sits INSIDE the boundary so it has a real adopter.
+        # Outside, it had nothing to hand a refused record to, and every candidate
+        # was an assertion: a no-op adopter claims the handles are spent, and
+        # "save() will displace it anyway" claims a later line always runs.
         with watchdog(PREFLIGHT_TIMEOUT_SECONDS), publish_attempt(args.env) as pub:
+            if stage.load(entry.file, entry.files, pub) and not args.force:
+                print(f"{entry.file}: containers already prepared and still fresh.")
+                return 0
+            _announce_shape(svc, queue, entry)
             images = svc.for_instagram_group(paths)
             items = pub.prepare_items(images, entry.files)
             for item in items:

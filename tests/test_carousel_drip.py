@@ -49,13 +49,22 @@ class FakeIG:
             raise self.fail_with               # before publishing
         self.publish_attempted = True          # media_publish has now been sent
         self.publishes += 1
-        if staged and self.fail_after_publish:
+        if self.fail_after_publish:
             raise self.fail_with               # Instagram already has the post
         return {"media_id": "M1", "permalink": "https://instagram.com/p/M1",
                 "image_url": "u0", "host": "uguu", "carousel": True}
 
     def publish(self, image, caption, sleep=None):
+        """The single-image path. Same failure points as the carousel one, or the
+        manual command's handling goes untested."""
+        self.publish_attempted = False
         self.caption = caption
+        if self.fail_always:
+            raise self.fail_with
+        self.publish_attempted = True
+        self.publishes += 1
+        if self.fail_after_publish:
+            raise self.fail_with
         return {"media_id": "M1", "permalink": "p", "image_url": "u", "host": "uguu"}
 
 
@@ -339,3 +348,94 @@ def test_manual_post_says_the_outcome_was_unknown_not_media_none(tmp_path):
         cli.main(["post", str(tmp_path)])
     assert "outcome unknown" in str(exc.value)
     assert "media None" not in str(exc.value)
+
+
+# --- never publish twice, on ANY path ----------------------------------------
+# Three rounds of this bug each found a new path because the decision was made per
+# raise site. These pin the invariant instead: any exception after the flag is set
+# means the post may be live, wherever it came from and whichever command ran.
+
+def _verdict(folder, winner="A.JPG"):
+    (folder / "verdict.json").write_text(
+        json.dumps({"winner": winner, "caption": "c", "queue": []}))
+
+
+def test_manual_post_records_an_uncertain_outcome_instead_of_raising(tmp_path, monkeypatch):
+    """`oneshot post` is the command the README documents as the daily one, and it
+    had the label without the handler — so PublishAttempted only changed the
+    exception type and the traceback read like the post had NOT gone through."""
+    make_jpeg(tmp_path / "A.JPG", capture=datetime(2026, 8, 2))
+    _verdict(tmp_path)
+    ig = FakeIG(fail_after_publish=True)
+    ig.fail_staged = False
+    monkeypatch.setattr(cli, "_publisher", lambda env: ig)
+
+    assert cli.main(["post", str(tmp_path), "--yes"]) == 1
+    assert ig.publishes == 1
+    rec = PostedLog(tmp_path).load()[-1]
+    assert rec["media_id"] is None and rec["source"] == "manual"
+
+
+def test_manual_post_does_not_publish_again_on_a_second_run(tmp_path, monkeypatch):
+    make_jpeg(tmp_path / "A.JPG", capture=datetime(2026, 8, 2))
+    _verdict(tmp_path)
+    ig = FakeIG(fail_after_publish=True)
+    ig.fail_staged = False
+    monkeypatch.setattr(cli, "_publisher", lambda env: ig)
+
+    cli.main(["post", str(tmp_path), "--yes"])
+    with pytest.raises(SystemExit) as exc:      # the already-posted guard catches it
+        cli.main(["post", str(tmp_path), "--yes"])
+    assert "outcome unknown" in str(exc.value)
+    assert ig.publishes == 1
+
+
+def test_a_failure_after_publishing_that_is_not_the_publish_call_is_still_maybe_live(
+        tmp_path, carousel, monkeypatch):
+    """The N2 shape. Clearing the stage is not publishing, runs after the post is
+    live, and used to be outside the block — so its failure read as an ordinary
+    error and left the entry queued with nothing logged."""
+    cli.main(["preflight", str(tmp_path)])
+
+    def boom(self, cover):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ContainerStage, "clear", boom)
+    assert cli.main(["post-next", str(tmp_path), "--force"]) == 1
+    assert carousel.publishes == 1
+
+    rec = PostedLog(tmp_path).load()[-1]
+    assert rec["media_id"] is None and "outcome_unknown" in rec
+    assert Queue(tmp_path).load() == []          # retired, so no second run picks it up
+
+
+def test_the_uncertain_record_is_written_even_if_the_stage_cannot_be_cleared(
+        tmp_path, carousel, monkeypatch):
+    """The log entry is what prevents the repeat; clearing the stage is only
+    housekeeping and must not be able to pre-empt it."""
+    cli.main(["preflight", str(tmp_path)])
+    carousel.fail_after_publish = True
+    monkeypatch.setattr(ContainerStage, "clear",
+                        lambda self, cover: (_ for _ in ()).throw(OSError("disk full")))
+    cli.main(["post-next", str(tmp_path), "--force"])
+    assert len(PostedLog(tmp_path).load()) == 1
+
+
+@pytest.mark.parametrize("command", ["post", "post-next"])
+def test_no_command_that_can_publish_leaves_the_post_repeatable(tmp_path, monkeypatch, command):
+    """Enumerated on purpose. Every command that can reach media_publish must
+    record the attempt, or that command is the next path this bug takes."""
+    for n in ("A.JPG", "B.JPG"):
+        make_jpeg(tmp_path / n, capture=datetime(2026, 8, 2))
+    _verdict(tmp_path)
+    Queue(tmp_path).enqueue([{"file": "A.JPG", "score": 9, "caption": "a", "set": "s"},
+                             {"file": "B.JPG", "score": 8.5, "caption": "b", "set": "s"}])
+    ig = FakeIG(fail_after_publish=True)
+    ig.fail_staged = False
+    monkeypatch.setattr(cli, "_publisher", lambda env: ig)
+
+    argv = [command, str(tmp_path)] + (["--yes"] if command == "post" else ["--force"])
+    assert cli.main(argv) == 1
+    assert ig.publishes == 1
+    assert PostedLog(tmp_path).load(), f"{command} left nothing in the posted log"
+    assert PostedLog(tmp_path).load()[-1]["media_id"] is None

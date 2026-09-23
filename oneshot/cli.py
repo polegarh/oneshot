@@ -119,24 +119,66 @@ def _publisher(env_path: str) -> InstagramPublisher:
                               imgbb_key=env.get("IMGBB_API_KEY"))
 
 
-def _publish(images: ImageService, winner_path: Path, caption: str, env_path: str) -> dict:
+@contextmanager
+def publish_attempt(env_path: str):
+    """Owns one publishing attempt, and decides at the boundary whether the post
+    may be live.
+
+    Three rounds of this bug class each found a new path, because the decision was
+    being made per raise site and every new step had to remember to make it. The
+    invariant is simpler than any of those handlers: ANY exception leaving this
+    block after media_publish was sent means the post may already be up, whatever
+    raised it and whether or not it was publishing at the time — a stage write, a
+    log line, the watchdog. Deciding here, from the flag, is what stops a fourth
+    path existing: code added inside the block is covered without knowing it."""
     pub = _publisher(env_path)
-    image = images.for_instagram(winner_path)
-    print(f"Staged {winner_path.name} ({len(image) // 1024} KB). Publishing…")
     try:
-        return pub.publish(image, caption)
+        yield pub
+    except PublishAttempted:
+        raise
     except Exception as exc:
-        raise _maybe_live(pub, exc) from exc
+        if pub.publish_attempted:
+            raise PublishAttempted(str(exc)) from exc
+        raise
 
 
-def _maybe_live(pub, exc: Exception) -> Exception:
-    """Label a failure that may already have reached Instagram.
+def _publish(images: ImageService, winner_path: Path, caption: str, env_path: str) -> dict:
+    with publish_attempt(env_path) as pub:
+        image = images.for_instagram(winner_path)
+        print(f"Staged {winner_path.name} ({len(image) // 1024} KB). Publishing…")
+        return pub.publish(image, caption)
 
-    Not retrying was only half the problem. A failure after media_publish left
-    nothing in the posted log and the entry still queued, so the next retry slot
-    twenty minutes later published the same post again — the duplicate moved, it
-    did not go away. The caller needs to tell the two cases apart to stop it."""
-    return PublishAttempted(str(exc)) if pub.publish_attempted else exc
+
+def record_uncertain(folder: Path, exc: Exception, *, day, winner, files,
+                     caption, source) -> None:
+    """Retire a post whose outcome we cannot determine.
+
+    Instagram may have it and there is no way to ask. Logging it as published is
+    the safe direction: a post we skip costs one day, a duplicate is on the
+    account for good, and this account posts once a day precisely because it would
+    rather miss than misfire. The null media_id and outcome_unknown are what tell
+    the owner to go and look."""
+    # The log entry is what stops the post being offered again, so it is written
+    # first and nothing is allowed to run before it. Clearing the stage is
+    # housekeeping — a stage that survives is refused on age or status anyway, and
+    # letting it fail here would cost the record that actually prevents a repeat.
+    PostedLog(folder).append({
+        "day": day,
+        "winner": winner,
+        "files": list(files),
+        "caption": caption,
+        "posted_at": datetime.now(timezone.utc).isoformat(),
+        "source": source,
+        "media_id": None,
+        "outcome_unknown": str(exc),
+    })
+    try:
+        ContainerStage(folder).clear(winner)
+    except Exception as clear_exc:
+        print(f"  (could not clear the preflight stage: {clear_exc})", flush=True)
+    print(f"UNCERTAIN for {winner}: {exc}. It may have published — not retrying. "
+          f"Check the account.", flush=True)
+    notify("oneshot post uncertain", f"{winner} may have posted — check the account")
 
 
 def _announce_shape(images: ImageService, queue: Queue, entry) -> None:
@@ -167,35 +209,32 @@ def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,
         return _publish(images, paths[0], entry.post_caption, env_path)
 
     _announce_shape(images, queue, entry)
-    pub = _publisher(env_path)
     stage = ContainerStage(folder)
-    staged = stage.load(entry.file, entry.files)
-    if staged and not pub.staged_still_usable(staged):
-        print("Preflight containers are no longer usable — rebuilding.")
-        stage.clear(entry.file)
-        staged = None
+    with publish_attempt(env_path) as pub:
+        staged = stage.load(entry.file, entry.files)
+        if staged and not pub.staged_still_usable(staged):
+            print("Preflight containers are no longer usable — rebuilding.")
+            stage.clear(entry.file)
+            staged = None
 
-    print(f"Publishing carousel of {len(paths)} "
-          f"({'preflighted' if staged else 'building containers now'})…")
-    try:
-        record = pub.publish_carousel(
-            [] if staged else images.for_instagram_group(paths),
-            entry.post_caption, staged=staged)
-    except TimeoutError as exc:
-        raise _maybe_live(pub, exc) from exc   # the budget is gone; the post may be live
-    except Exception as exc:
-        if pub.publish_attempted:
-            raise _maybe_live(pub, exc) from exc
-        if not staged:
-            raise
-        # Only reachable while the failure is provably before media_publish, so
-        # the rebuild cannot duplicate a post Instagram already accepted. The
-        # outer watchdog is still armed, so this second pass is bounded too.
-        print("Staged carousel failed before publishing — rebuilding containers, one retry.")
-        stage.clear(entry.file)
-        record = pub.publish_carousel(images.for_instagram_group(paths), entry.post_caption)
-    stage.clear(entry.file)
-    return record
+        print(f"Publishing carousel of {len(paths)} "
+              f"({'preflighted' if staged else 'building containers now'})…")
+        try:
+            record = pub.publish_carousel(
+                [] if staged else images.for_instagram_group(paths),
+                entry.post_caption, staged=staged)
+        except TimeoutError:
+            raise            # the budget is spent; never start a second pass
+        except Exception:
+            # The retry decision only. Labelling is the context manager's job, so
+            # every re-raise here is still classified from the flag.
+            if pub.publish_attempted or not staged:
+                raise
+            print("Staged carousel failed before publishing — rebuilding containers, one retry.")
+            stage.clear(entry.file)
+            record = pub.publish_carousel(images.for_instagram_group(paths), entry.post_caption)
+        stage.clear(entry.file)      # inside the block: a failure here is still maybe-live
+        return record
 
 
 def cmd_prep(args) -> int:
@@ -269,7 +308,12 @@ def cmd_post(args) -> int:
         print("Skipped. No post is better than a bad post.")
         return 0
 
-    record = _publish(ImageService(), winner_path, v.caption, args.env)
+    try:
+        record = _publish(ImageService(), winner_path, v.caption, args.env)
+    except PublishAttempted as exc:
+        record_uncertain(folder, exc, day=day, winner=v.winner, files=[v.winner],
+                         caption=v.caption, source="manual")
+        return 1
     record.update({
         "day": day,
         "winner": v.winner,
@@ -348,24 +392,9 @@ def cmd_post_next(args) -> int:
         with watchdog(DRIP_TIMEOUT_SECONDS):
             record = _publish_entry(ImageService(), queue, entry, folder, args.env)
     except PublishAttempted as exc:
-        # Instagram may have the post and we have no way to ask. Retire the entry
-        # as if it went out: a post we skipped costs one day, a duplicate is on the
-        # account for good. The log says outcome_unknown so the owner can check.
-        ContainerStage(folder).clear(entry.file)
-        PostedLog(folder).append({
-            "day": entry.capture_date,
-            "winner": entry.file,
-            "files": list(entry.files),
-            "caption": entry.post_caption,
-            "posted_at": datetime.now(timezone.utc).isoformat(),
-            "source": "drip",
-            "media_id": None,
-            "outcome_unknown": str(exc),
-        })
+        record_uncertain(folder, exc, day=entry.capture_date, winner=entry.file,
+                         files=entry.files, caption=entry.post_caption, source="drip")
         queue.mark_posted(entry)
-        print(f"Drip UNCERTAIN for {entry.file}: {exc}. It may have published — "
-              f"not retrying. Check the account.", flush=True)
-        notify("oneshot drip uncertain", f"{entry.file} may have posted — check the account")
         return 1
     except Exception as exc:
         print(f"Drip FAILED for {entry.file}: {exc}", flush=True)
@@ -418,8 +447,7 @@ def cmd_preflight(args) -> int:
     svc = ImageService()
     _announce_shape(svc, queue, entry)
     try:
-        with watchdog(PREFLIGHT_TIMEOUT_SECONDS):
-            pub = _publisher(args.env)
+        with watchdog(PREFLIGHT_TIMEOUT_SECONDS), publish_attempt(args.env) as pub:
             images = svc.for_instagram_group(paths)
             items = pub.prepare_items(images, entry.files)
             for item in items:

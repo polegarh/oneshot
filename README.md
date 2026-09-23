@@ -111,7 +111,7 @@ The token auto-refreshes past 30 days and caches in `~/.oneshot/ig_token.json`.
   applies to everything automatically.
 - **Related frames post together.** Frames the ranker flags `near_dupe_of:<file>`
   used to be thinned to the best one. They are now gathered into a single
-  **carousel** post (best frame first, up to 10) with one caption in the
+  **carousel** post (the ranker's order, cover first, up to 10) with one caption in the
   ringmaster voice — see RUBRIC.md. A cluster of one is an ordinary single post,
   unchanged.
 - **A carousel shares one canvas.** Instagram crops every item in a carousel to

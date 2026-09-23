@@ -222,13 +222,29 @@ class PostedLog:
 
     def posted_on(self, day) -> dict | None:
         """The record actually published on local calendar date `day` (by posted_at)."""
+        return next(iter(self.posted_all_on(day)), None)
+
+    def posted_all_on(self, day) -> list[dict]:
+        """Every record published on local calendar date `day`.
+
+        Normally one. More than one means the once-a-day gate did not hold, which
+        is the case worth being able to count rather than merely detect."""
+        out = []
         for r in self.load():
             ts = r.get("posted_at")
             if not ts:
                 continue
             try:
                 if datetime.fromisoformat(ts).astimezone().date() == day:
-                    return r
+                    out.append(r)
             except ValueError:
                 continue
-        return None
+        return out
+
+    def posted_count_on(self, day) -> int:
+        """How many posts this local calendar date already carries.
+
+        An outcome_unknown record counts. It may be live, and a notification that
+        called it the first post of the day when Instagram already has one would
+        be wrong in the direction that matters."""
+        return len(self.posted_all_on(day))

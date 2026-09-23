@@ -92,6 +92,38 @@ def notify(title: str, message: str) -> None:
         pass
 
 
+_ORDINAL_SUFFIX = {1: "st", 2: "nd", 3: "rd"}
+
+
+def _ordinal(n: int) -> str:
+    """11th, 12th and 13th break the last-digit rule, hence the teens check."""
+    suffix = "th" if 10 <= n % 100 <= 20 else _ORDINAL_SUFFIX.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def notify_posted(folder: Path, subject: str | None, pub) -> None:
+    """Say that a post went out, and WHICH post of the day it is.
+
+    The count is the point. "Posted" would not have caught the day this account
+    published several times over; "3rd post today" would have, from the desktop,
+    without anyone reading a log. It is read from the posted log, which does not
+    yet contain this post — so the ordinal is what is already there plus one.
+
+    Best effort, and deliberately so: this runs after the post is already on
+    Instagram, so a broken log or a missing notifier must not turn a successful
+    post into a failure."""
+    try:
+        record = pub.last_record or {}
+        nth = PostedLog(folder).posted_count_on(datetime.now().astimezone().date()) + 1
+        line = " · ".join(p for p in (
+            subject, f"{_ordinal(nth)} post today", f"via {record.get('host', '?')}") if p)
+        permalink = record.get("permalink")
+        notify(f"oneshot · {pub.cfg.user_id}",
+               f"{line}\n{permalink}" if permalink else line)
+    except Exception:
+        pass
+
+
 def schedule_entries(hour: int, offsets=None) -> list[tuple[int, int]]:
     """The scheduled slot plus retries, clamped to the same calendar day: the
     once-per-day gate is what makes a retry a no-op, so a slot that crossed
@@ -122,7 +154,7 @@ def _publisher(env_path: str) -> InstagramPublisher:
 
 
 @contextmanager
-def publish_attempt(env_path: str):
+def publish_attempt(env_path: str, folder: Path | None = None, subject: str | None = None):
     """Owns one publishing attempt, and decides at the boundary whether the post
     may be live.
 
@@ -144,6 +176,13 @@ def publish_attempt(env_path: str):
         if pub.publish_attempted:
             raise PublishAttempted(str(exc)) from exc
         raise
+    else:
+        # Success, and the same argument as the classification above: the two
+        # places that PRINT a success are two call sites against a general
+        # requirement, and a third command added later would post silently.
+        # Deciding here, from the flag, is what makes that impossible.
+        if pub.publish_attempted and folder is not None:
+            notify_posted(folder, subject, pub)
     finally:
         # Every image this attempt put on a public host comes down here, on the
         # way out of every path — success, failure, or maybe-live. It is the same
@@ -158,8 +197,9 @@ def publish_attempt(env_path: str):
             pass    # including the watchdog: see release()
 
 
-def _publish(images: ImageService, winner_path: Path, caption: str, env_path: str) -> dict:
-    with publish_attempt(env_path) as pub:
+def _publish(images: ImageService, winner_path: Path, caption: str, env_path: str,
+             folder: Path | None = None) -> dict:
+    with publish_attempt(env_path, folder, winner_path.name) as pub:
         image = images.for_instagram(winner_path)
         print(f"Staged {winner_path.name} ({len(image) // 1024} KB). Publishing…")
         return pub.publish(image, caption)
@@ -222,11 +262,11 @@ def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,
     must cost a slower post, never a broken one."""
     paths = [queue.dir / f for f in entry.files]
     if not entry.is_carousel:
-        return _publish(images, paths[0], entry.post_caption, env_path)
+        return _publish(images, paths[0], entry.post_caption, env_path, folder)
 
     _announce_shape(images, queue, entry)
     stage = ContainerStage(folder)
-    with publish_attempt(env_path) as pub:
+    with publish_attempt(env_path, folder, entry.file) as pub:
         staged = stage.load(entry.file, entry.files)
         if staged and not pub.staged_still_usable(staged):
             print("Preflight containers are no longer usable — rebuilding.")
@@ -329,7 +369,7 @@ def cmd_post(args) -> int:
         return 0
 
     try:
-        record = _publish(ImageService(), winner_path, v.caption, args.env)
+        record = _publish(ImageService(), winner_path, v.caption, args.env, folder)
     except PublishAttempted as exc:
         record_uncertain(folder, exc, day=day, winner=v.winner, files=[v.winner],
                          caption=v.caption, source="manual")

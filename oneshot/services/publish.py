@@ -383,6 +383,10 @@ class InstagramPublisher:
         # account needs, but the reason it is not done should be a choice on
         # record rather than an oversight.
         self.publish_attempted = False
+        # The record of the post this attempt actually made, or None. The
+        # boundary needs it to say what went out, and it cannot see the value the
+        # `with` block returns — so the publisher leaves it here on the way past.
+        self.last_record: dict | None = None
 
     def arm(self) -> None:
         """Permit this publisher to publish. Only cli.publish_attempt calls it,
@@ -435,12 +439,13 @@ class InstagramPublisher:
         self._require_armed()
         item = self._container_for(image, caption=caption, sleep=sleep)
         media_id = self._publish_container(item["container_id"])
-        return {
+        self.last_record = {
             "media_id": media_id,
             "permalink": self._permalink(media_id),
             "image_url": item["image_url"],
             "host": item["host"],
         }
+        return self.last_record
 
     def publish_carousel(self, images: list[bytes], caption: str,
                          staged: list[dict] | None = None, sleep=time.sleep) -> dict:
@@ -461,7 +466,7 @@ class InstagramPublisher:
         )
         self._wait_finished(parent, sleep=sleep)
         media_id = self._publish_container(parent)
-        return {
+        self.last_record = {
             "media_id": media_id,
             "permalink": self._permalink(media_id),
             "image_url": items[0]["image_url"],
@@ -469,6 +474,7 @@ class InstagramPublisher:
             "items": [_public_item(i) for i in items],
             "carousel": True,
         }
+        return self.last_record
 
     def _container_for(self, image: bytes, caption: str | None = None,
                        is_carousel_item: bool = False, filename: str = "oneshot.jpg",

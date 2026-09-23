@@ -31,6 +31,12 @@ class FakeIG:
         self.armed = False
         self.uploads = []                  # delete handles this attempt still owes
         self.released = None               # what release() was given to clean up
+        # The real publisher leaves its record here on the way past, for the
+        # boundary to report. test_the_real_publisher_leaves_its_record_behind
+        # pins that on InstagramPublisher itself, so this is a mirror, not the
+        # evidence for it.
+        self.last_record = None
+        self.cfg = IGConfig(user_id="17841400000000000", access_token="L")
 
     def arm(self):
         self.armed = True
@@ -95,9 +101,10 @@ class FakeIG:
         self.publishes += 1
         if self.fail_after_publish:
             raise self.fail_with               # Instagram already has the post
-        return {"media_id": "M1", "permalink": "https://instagram.com/p/M1",
-                "image_url": "u0", "host": "uguu", "carousel": True,
-                "items": [_public_item(i) for i in items]}
+        self.last_record = {"media_id": "M1", "permalink": "https://instagram.com/p/M1",
+                            "image_url": "u0", "host": "uguu", "carousel": True,
+                            "items": [_public_item(i) for i in items]}
+        return self.last_record
 
     def publish(self, image, caption, sleep=None):
         """The single-image path. Same failure points as the carousel one, or the
@@ -111,7 +118,9 @@ class FakeIG:
         self.publishes += 1
         if self.fail_after_publish:
             raise self.fail_with
-        return {"media_id": "M1", "permalink": "p", "image_url": "u", "host": "uguu"}
+        self.last_record = {"media_id": "M1", "permalink": "https://instagram.com/p/M1",
+                            "image_url": "u", "host": "uguu"}
+        return self.last_record
 
 
 @pytest.fixture

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .config import load_env, photos_dir
-from .models import IGConfig, Verdict
+from .models import MAX_CAROUSEL_ITEMS, IGConfig, Verdict
 from .services.publish import CONTAINER_TTL_HOURS
 from .services import (
     ContainerStage, ImageService, InstagramPublisher, PostedLog, Queue, TokenStore,
@@ -168,10 +168,15 @@ def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,
         record = pub.publish_carousel(
             [] if staged else images.for_instagram_group(paths),
             entry.post_caption, staged=staged)
+    except TimeoutError:
+        raise            # the watchdog fired; the budget is gone and the post may be live
     except Exception:
-        if not staged:
+        if not staged or pub.publish_attempted:
             raise
-        print("Staged carousel failed — rebuilding containers and retrying once.")
+        # Only reachable while the failure is provably before media_publish, so
+        # the rebuild cannot duplicate a post Instagram already accepted. The
+        # outer watchdog is still armed, so this second pass is bounded too.
+        print("Staged carousel failed before publishing — rebuilding containers, one retry.")
         stage.clear(entry.file)
         record = pub.publish_carousel(images.for_instagram_group(paths), entry.post_caption)
     stage.clear(entry.file)
@@ -289,7 +294,10 @@ def cmd_enqueue(args) -> int:
     if missing:
         print(f"  ({len(missing)} carousel(s) have no 'carousel_caption' and fall back to the "
               f"cover's line: {', '.join(missing)}. Add one — see RUBRIC.md.)")
-    framed = sum(len(e.files) for e in added)
+    if queue.overflow:
+        print(f"  ({len(queue.overflow)} above the {MAX_CAROUSEL_ITEMS}-frame carousel limit, "
+              f"not queued: {', '.join(queue.overflow)})")
+    framed = sum(len(e.files) for e in added) + len(queue.overflow)
     skipped = len(eligible) - framed
     if skipped:
         print(f"  ({skipped} skipped: already queued/posted, or a near-dupe of one)")

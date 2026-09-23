@@ -17,6 +17,14 @@ def _aspect(data: bytes) -> float:
     return w / h
 
 
+def _margins(data: bytes) -> tuple[int, int, int, int]:
+    """Top, bottom, left, right white margin around the photo, in pixels."""
+    img = Image.open(io.BytesIO(data))
+    W, H = img.size
+    l, t, r, b = img.convert("L").point(lambda px: 255 if px < 215 else 0).getbbox()
+    return (t, H - b, l, W - r)
+
+
 def test_group_render_gives_every_frame_one_shared_shape(tmp_path):
     land = make_jpeg(tmp_path / "LAND.JPG", size=(4000, 3000))
     port = make_jpeg(tmp_path / "PORT.JPG", size=(3000, 4000))
@@ -48,22 +56,52 @@ def test_mixed_orientations_get_the_same_area_each(tmp_path):
     assert abs(areas[0] - areas[1]) / max(areas) < 0.02
 
 
-def test_a_uniform_shape_group_renders_exactly_as_single_posts(tmp_path):
-    """Padding is only the price of mixing shapes. An all-landscape carousel must
-    look exactly like the single posts it replaces."""
-    a = make_jpeg(tmp_path / "A.JPG", size=(4000, 3000))
-    b = make_jpeg(tmp_path / "B.JPG", size=(6000, 4500))
+def test_a_uniform_shape_group_is_never_letterboxed(tmp_path):
+    """Padding is only the price of mixing shapes. Frames that already share a
+    shape sit on a canvas of that same shape, so only the mat separates them from
+    the single posts they replace."""
+    a = make_jpeg(tmp_path / "A.JPG", size=(4000, 3000), color=(10, 10, 10))
+    b = make_jpeg(tmp_path / "B.JPG", size=(6000, 4500), color=(10, 10, 10))
     svc = ImageService()
     out = svc.for_instagram_group([a, b])
-    assert _size(out[0]) == _size(out[1]) == _size(svc.for_instagram(a))
+    assert _size(out[0]) == _size(out[1])
+    for data in out:                       # equal on all four sides = nothing letterboxed
+        m = _margins(data)
+        assert max(m) - min(m) <= 1
+
+
+def test_a_group_of_one_is_never_letterboxed(tmp_path):
+    land = make_jpeg(tmp_path / "LAND.JPG", size=(4000, 3000), color=(10, 10, 10))
+    m = _margins(ImageService().for_instagram_group([land])[0])
+    assert max(m) - min(m) <= 1
+
+
+def test_the_carousel_mat_is_deeper_than_a_single_posts_hairline(tmp_path):
+    """A shared canvas gives the tight axis only the bare margin, so a hairline
+    there reads as the photo falling off the edge. The carousel mat is deeper on
+    purpose; single posts keep the hairline."""
+    svc = ImageService()
+    assert svc.group_border_frac > svc.border_frac * 2
+
+
+def test_a_deeper_mat_evens_out_a_mixed_group(tmp_path):
+    """The measurable version of "it looks lopsided": worst margin over best."""
+    land = make_jpeg(tmp_path / "L.JPG", size=(4000, 3000), color=(10, 10, 10))
+    port = make_jpeg(tmp_path / "P.JPG", size=(3000, 3600), color=(10, 10, 10))
+
+    def worst_ratio(svc):
+        out = svc.for_instagram_group([land, port])
+        return max(max(_margins(d)) / max(1, min(_margins(d))) for d in out)
+
+    assert worst_ratio(ImageService()) < worst_ratio(ImageService(group_border_frac=0.018))
+    assert worst_ratio(ImageService()) < 3.5
 
 
 def _photo_box(data: bytes) -> tuple[int, int]:
     """Size of the non-white region — the photo itself, without its matte."""
-    img = Image.open(io.BytesIO(data)).convert("L")
-    dark = img.point(lambda px: 255 if px < 200 else 0)
-    return dark.getbbox()[2:] and (dark.getbbox()[2] - dark.getbbox()[0],
-                                   dark.getbbox()[3] - dark.getbbox()[1])
+    box = Image.open(io.BytesIO(data)).convert("L").point(
+        lambda px: 255 if px < 200 else 0).getbbox()
+    return (box[2] - box[0], box[3] - box[1])
 
 
 def test_no_frame_is_cropped_to_fit_the_shared_canvas(tmp_path):
@@ -87,12 +125,12 @@ def test_group_render_stays_inside_instagrams_aspect_window(tmp_path):
         assert IG_MIN_ASPECT <= _aspect(data) <= IG_MAX_ASPECT
 
 
-def test_a_group_of_one_renders_the_same_as_a_single_post(tmp_path):
-    """The look of a single post must not change just because it went through the
-    carousel path."""
+def test_the_single_post_hairline_is_untouched(tmp_path):
+    """Carousels got a deeper mat; the daily single post must not change at all."""
     land = make_jpeg(tmp_path / "LAND.JPG", size=(4000, 3000))
     svc = ImageService()
-    assert _size(svc.for_instagram_group([land])[0]) == _size(svc.for_instagram(land))
+    assert svc.border_frac == 0.018
+    assert _size(svc.for_instagram(land)) == (1080, 820)
 
 
 def test_group_render_keeps_a_border_on_every_frame(tmp_path):
@@ -112,3 +150,65 @@ def test_single_render_is_untouched_by_the_group_path(tmp_path):
     port = make_jpeg(tmp_path / "PORT.JPG", size=(3000, 4000))
     w, h = _size(ImageService().for_instagram(port))
     assert h == 1080 and w < 1080
+
+
+# --- resolution: the boundary the "renders as single posts" claim really has ---
+
+def test_a_frame_smaller_than_the_canvas_is_not_enlarged(tmp_path):
+    """The single-post path clamps its scale and never upsamples. The carousel
+    path has to follow the same rule, or exactly the frames least able to take it
+    get enlarged and then sharpened."""
+    small = make_jpeg(tmp_path / "S.JPG", size=(800, 600), color=(10, 10, 10))
+    pw, ph = _photo_box(ImageService().for_instagram_group([small])[0])
+    assert (pw, ph) == (800, 600)
+
+
+def test_a_small_frame_beside_a_large_one_keeps_its_native_size(tmp_path):
+    """The case that hides: both sit on one canvas, so nothing looks wrong while
+    one of them is quietly enlarged."""
+    big = make_jpeg(tmp_path / "B.JPG", size=(4000, 3000), color=(10, 10, 10))
+    small = make_jpeg(tmp_path / "S.JPG", size=(900, 675), color=(10, 10, 10))
+    out = ImageService().for_instagram_group([big, small])
+    assert _size(out[0]) == _size(out[1])          # one shared canvas
+    assert _photo_box(out[1]) == (900, 675)        # drawn at native, not stretched
+    assert _photo_box(out[0])[0] > 900             # the large one is unaffected
+
+
+def test_the_canvas_shrinks_rather_than_padding_a_clamped_frame(tmp_path):
+    """A clamped frame must not leave a band of mat where a photo should be."""
+    small = make_jpeg(tmp_path / "S.JPG", size=(800, 600), color=(10, 10, 10))
+    svc = ImageService()
+    W, H = _size(svc.for_instagram_group([small])[0])
+    margin = round(svc.target_width * svc.group_border_frac)
+    assert (W, H) == (800 + 2 * margin, 600 + 2 * margin)
+
+
+# --- content: assertions that a flat fill could not have made ---
+
+def test_each_frame_lands_in_its_own_slot(tmp_path):
+    """With flat test images two frames of one shape are indistinguishable, so a
+    swapped carousel order would pass. These are distinguishable."""
+    from tests.conftest import corner_colour, make_pattern_jpeg
+    a = make_pattern_jpeg(tmp_path / "A.JPG", size=(1600, 1200), seed=1)
+    b = make_pattern_jpeg(tmp_path / "B.JPG", size=(1600, 1200), seed=3)
+    out = ImageService().for_instagram_group([a, b])
+    assert corner_colour(out[0]) != corner_colour(out[1])
+    reversed_out = ImageService().for_instagram_group([b, a])
+    assert corner_colour(reversed_out[0]) == corner_colour(out[1])
+
+
+def test_the_group_render_is_deterministic(tmp_path):
+    """Byte-for-byte on re-render, with real content rather than a flat fill."""
+    from tests.conftest import make_pattern_jpeg
+    a = make_pattern_jpeg(tmp_path / "A.JPG", size=(2000, 1500), seed=2)
+    b = make_pattern_jpeg(tmp_path / "B.JPG", size=(2000, 1500), seed=5)
+    assert ImageService().for_instagram_group([a, b]) == \
+           ImageService().for_instagram_group([a, b])
+
+
+def test_a_high_entropy_frame_still_encodes(tmp_path):
+    """Pillow's default MAXBLOCK overflows on noisy frames with optimize=True."""
+    from tests.conftest import make_pattern_jpeg
+    noisy = make_pattern_jpeg(tmp_path / "N.JPG", size=(1600, 1200), seed=7)
+    assert ImageService().for_instagram_group([noisy])[0]
+    assert ImageService().for_instagram(noisy)

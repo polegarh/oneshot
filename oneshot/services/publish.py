@@ -18,7 +18,9 @@ REFRESH_AFTER_DAYS = 30
 # still has room to rebuild rather than discovering the expiry at publish time.
 CONTAINER_TTL_HOURS = 24
 STAGE_SAFE_TTL_HOURS = 20
-USABLE_STATUS = ("FINISHED", "PUBLISHED")
+# Only FINISHED. PUBLISHED means the container's media object has already gone
+# out, so reusing it is reusing something spent — not a status to trust a stage on.
+USABLE_STATUS = ("FINISHED",)
 
 _USER_AGENT = "oneshot/0.1 (personal photo poster)"   # some hosts 403 the default UA
 
@@ -38,6 +40,11 @@ def build_session(timeout: tuple[float, float] = (CONNECT_TIMEOUT, READ_TIMEOUT)
             return super().request(*args, **kwargs)
 
     return _TimeoutSession()
+
+
+class PublishAttempted(RuntimeError):
+    """A failure at or after the media_publish call, so the post may already be
+    live. Never retry on this — the retry is what turns one post into two."""
 
 
 def _ok(r, label: str):
@@ -177,10 +184,12 @@ class InstagramPublisher:
         self.cfg = cfg
         self.http = http
         self.imgbb_key = imgbb_key
+        self.publish_attempted = False   # True once media_publish has been sent
 
     def publish(self, image: bytes, caption: str, sleep=time.sleep) -> dict:
         """A single-image post. Unchanged behaviour: the first host Meta actually
         accepts wins, and a host whose URL Meta cannot fetch falls through."""
+        self.publish_attempted = False
         item = self._container_for(image, caption=caption, sleep=sleep)
         media_id = self._publish_container(item["container_id"])
         return {
@@ -195,6 +204,7 @@ class InstagramPublisher:
         """A carousel post. Item containers are created first (or reused from a
         preflight run), then one parent container lists them, then the parent is
         published through the same call a single post uses."""
+        self.publish_attempted = False
         if not images and not staged:
             raise ValueError("a carousel needs at least one image")
         items = staged if staged else [
@@ -302,6 +312,10 @@ class InstagramPublisher:
         raise TimeoutError(f"container {container_id} not FINISHED after {attempts} tries")
 
     def _publish_container(self, container_id: str) -> str:
+        """Everything after this flag is set may have reached Instagram. The flag
+        is set BEFORE the request, not after: a timeout mid-POST is exactly the
+        case where Meta has the post and we do not have the answer."""
+        self.publish_attempted = True
         r = self.http.post(f"{GRAPH}/{API_VERSION}/{self.cfg.user_id}/media_publish", params={
             "creation_id": container_id,
             "access_token": self.cfg.access_token,

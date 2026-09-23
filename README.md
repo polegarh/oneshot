@@ -117,10 +117,12 @@ The token auto-refreshes past 30 days and caches in `~/.oneshot/ig_token.json`.
 - **A carousel shares one canvas.** Instagram crops every item in a carousel to
   the first item's shape, so mixing a horizontal and a vertical frame would cut
   the border off one of them. Instead every frame is scaled to the same area, the
-  canvas is sized to hold them all, and the leftover space is matte — same border
-  depth on all four sides, nothing cropped, no frame deciding the shape for the
-  others. A carousel that is all one shape looks exactly like the single posts it
-  replaces.
+  canvas is sized to hold them all, and the leftover space is mat — nothing
+  cropped, nothing enlarged past its native size, and no frame deciding the shape
+  for the others. A carousel that is all one shape is never letterboxed; its mat
+  is deeper than a single post's hairline, because a shared canvas gives the tight
+  axis only the bare margin and a hairline there reads as the photo falling off
+  the edge.
 - **Carousels are prepared in advance.** `oneshot preflight` renders, uploads and
   creates every item's Instagram container hours before the post, so `post-next`
   only has to create the parent container and publish. `setup-scheduler` installs

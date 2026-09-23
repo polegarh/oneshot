@@ -34,6 +34,7 @@ def _capture_day(src: Path) -> str:
 class Queue:
     def __init__(self, folder: Path):
         self.folder = Path(folder)
+        self.overflow: list[str] = []
 
     @property
     def dir(self) -> Path:
@@ -57,30 +58,31 @@ class Queue:
 
     def enqueue(self, items, *, already_posted=frozenset(),
                 now: datetime | None = None) -> list[QueueEntry]:
-        """Copy approved frames into queue/ with their captions, grouping related
-        frames into one post.
+        """Copy approved frames into queue/ with their captions, gathering the
+        ranker's themed sets into one post each.
 
-        Related means near_dupe_of — the similarity signal the ranker already
-        emits. Reusing it is deliberate: a second, separate notion of "related"
-        could disagree with the first, and then the queue and the ranker would be
-        describing different pictures. What changed is what we do with a cluster:
-        it used to be thinned down to its best frame, and now it is carried whole
-        and published as a carousel. A cluster of one is a single post, byte for
-        byte as before."""
+        Two different signals, doing two different jobs. `near_dupe_of` still means
+        redundant — several frames of one moment, keep the best and drop the rest,
+        exactly as before. `set` is the new one: the ranker names a theme and lists
+        the frames that belong to it, and those become a carousel. They are
+        deliberately not the same thing. Frames of one moment make a repetitive
+        carousel; frames that share an idea but not a subject make a good one, and
+        only something that can look at the pictures can tell them apart."""
         self.dir.mkdir(parents=True, exist_ok=True)
         now = now or datetime.now(timezone.utc)
 
         entries = self.load()
         represented = {f for e in entries for f in e.files} | set(already_posted)
         added: list[QueueEntry] = []
-        for members in self._clusters(items, represented, set(already_posted)):
-            members = sorted(members, key=lambda i: (-(i.get("score") or 0), i["file"]))
-            members = members[:MAX_CAROUSEL_ITEMS]     # Instagram publishes at most 10
+        self.overflow = []          # frames a set's 10-item cap cut, so enqueue can say so
+        for members in self._sets(items, represented, set(already_posted)):
+            if len(members) > MAX_CAROUSEL_ITEMS:      # Instagram publishes at most 10
+                self.overflow += [i["file"] for i in members[MAX_CAROUSEL_ITEMS:]]
+                members = members[:MAX_CAROUSEL_ITEMS]
             cover = members[0]
             for item in members:
-                src = self.folder / item["file"]
-                if not src.exists():
-                    raise SystemExit(f"cannot queue missing file: {src}")
+                if not (self.folder / item["file"]).exists():
+                    raise SystemExit(f"cannot queue missing file: {self.folder / item['file']}")
             for item in members:
                 shutil.copy2(self.folder / item["file"], self.dir / item["file"])
             entry = QueueEntry(
@@ -102,28 +104,56 @@ class Queue:
         return added
 
     @staticmethod
-    def _clusters(items, represented: set[str], already_posted: set[str]) -> list[list[dict]]:
-        """Walk near_dupe_of links into clusters, highest score first so the best
-        frame of a cluster is the one the rest attach to."""
-        ordered = sorted(items, key=lambda i: (-(i.get("score") or 0), i["file"]))
-        present = {i["file"] for i in ordered}
+    def _dupe_root(fname: str, link: dict[str, str]) -> str:
+        """Follow near_dupe_of links to the end of the chain.
+
+        Walking these links in score order used to decide the answer: the same
+        three frames could come out as one post or as two posts of near-duplicates
+        depending on which way the scores ran. Resolving to a root makes link
+        direction and score order irrelevant. Real batches contain cycles — two
+        frames each flagged as the dupe of the other — so a seen-set ends the walk
+        and the cycle's lowest filename is its root, which is arbitrary but stable."""
+        seen = [fname]
+        cur = fname
+        while cur in link:
+            nxt = link[cur]
+            if nxt in seen:
+                return min(seen[seen.index(nxt):])
+            seen.append(nxt)
+            cur = nxt
+        return cur
+
+    @classmethod
+    def _sets(cls, items, represented: set[str], already_posted: set[str]) -> list[list[dict]]:
+        """Drop redundant frames, then group what survives by the ranker's `set`.
+
+        Order inside a set is the order the ranker listed them in, because only the
+        ranker knows whether it wrote a sequence that has to read in time or a theme
+        that should lead with its strongest frame. The first frame is the cover."""
+        link = {i["file"]: t for i in items if (t := _dupe_target(i))}
+        by_root: dict[str, list[dict]] = {}
+        for item in items:
+            by_root.setdefault(cls._dupe_root(item["file"], link), []).append(item)
+
+        kept = []
+        for root, members in by_root.items():
+            names = {m["file"] for m in members} | {root}
+            if names & already_posted or names & represented:
+                continue                      # the moment is already up or already queued
+            best = max(members, key=lambda i: ((i.get("score") or 0), i["file"]))
+            kept.append(best)
+            represented.add(best["file"])
+
+        order = {i["file"]: n for n, i in enumerate(items)}
         groups: dict[str, list[dict]] = {}
-        head_of: dict[str, str] = {}
-        for item in ordered:
-            fname = item["file"]
-            if fname in represented:
-                continue
-            target = _dupe_target(item)
-            if target and (target in already_posted or target in represented):
-                continue          # the keeper is already up or already queued
-            head = None
-            if target:
-                head = head_of.get(target) or (target if target in present else None)
-            if head is None:
-                head = fname
-            groups.setdefault(head, []).append(item)
-            head_of[fname] = head
-        return list(groups.values())
+        singles: list[list[dict]] = []
+        for item in sorted(kept, key=lambda i: order.get(i["file"], 0)):
+            name = (item.get("set") or "").strip()
+            if name:
+                groups.setdefault(name, []).append(item)
+            else:
+                singles.append([item])
+        return list(groups.values()) + singles
 
     def next_unposted(self, posted_files: set[str]) -> QueueEntry | None:
         """Oldest-by-capture queued post not yet published. posted_files is a safety

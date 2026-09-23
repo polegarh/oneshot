@@ -87,38 +87,67 @@ with **its own caption in your voice**. Captions are written HERE (the scheduler
 can't write them). Then `oneshot enqueue` moves them into the queue; the scheduler
 drips the oldest one each day.
 
-Frames of the same moment do **not** get killed any more — they get posted
-together. Flag them `near_dupe_of:<best file>` exactly as before; enqueue now
-gathers each flagged cluster into one **carousel** post (best frame first, up to
-10 frames) instead of throwing the rest away. One frame in a cluster is still a
-plain single post, unchanged.
+Near-dupes still get killed. Several frames of one moment make a boring carousel,
+so flag them `near_dupe_of:<best file>` exactly as before and only the best one
+survives.
+
+## Sets — the carousel
+
+A **set** is several photos that look unrelated but share one idea, posted
+together with a caption that ties them up. That is the whole point of the format:
+not more frames, *better* frames that add up to something a single photo cannot say.
+
+Put a `"set": "<short-slug>"` on each frame that belongs to one. Same slug, same
+post. Up to 10 frames.
+
+**Good sets** are one idea running through different subjects, places and light:
+- Five different hats on five different people. *Vail decided Oktoberfest is a hat contest.*
+- The same dog turning up all day in other people's photos.
+- Everyone who fully committed to the costume, shot hours and miles apart.
+
+**A set can also be a sequence** when the frames earn it: a setup and a payoff.
+Two steins held up, then two steins to the face. That works because the second
+frame *changes* something. Four takes of the same toast do not — that is a
+near-dupe cluster wearing a carousel as a disguise.
+
+**Bad sets, and these are the trap:**
+- Four frames of one moment. Repetitive. Flag them `near_dupe_of` instead.
+- A set made to use up good frames. A set needs an idea, not a leftovers bin.
+- Anything you would describe as "more photos from the same thing".
+
+**The test:** if you cannot write the tying caption, it is not a set. Post the
+best frame on its own and move on. A strong single beats a weak carousel every time.
+
+**Order matters and you control it.** List a set's frames in the order they should
+be swiped. The first one is the cover — the only frame that shows in the feed, so
+it has to earn the tap. For a sequence, list them in the order they happened.
 
 ## Carousel captions — the ringmaster voice
 
-A cluster needs one caption for the whole post, and it is written in a different
-voice from the single-photo captions. Put it on the cluster's best frame as
-**`carousel_caption`**.
+A set gets one caption for the whole post, written in a different voice from the
+single-photo captions. Put it on the set's **first** frame as `carousel_caption`.
 
-You are the ringmaster of the orchestra, teasing the crowd about what is coming.
-Playful, silly, funny. A short paragraph — two or three sentences.
+You are the ringmaster, teasing the crowd about what is coming. Playful, silly,
+funny. A short paragraph — two or three sentences.
 
-- **Tease the sequence, do not narrate it.** Set up what the viewer is about to
-  swipe through. Never list or describe the individual frames; they can see them.
-- Build a little anticipation, then get out of the way.
+- **Tie the frames together.** Name the thread, do not narrate the pictures. The
+  caption is the reason these particular photos are one post.
+- **Tease the swipe.** Build a little anticipation, then get out of the way.
+- Never list or describe the individual frames. The viewer can see them.
 - Silly is the point. A single-photo caption can be quiet and serious. This one
   should not be.
-- One paragraph. Instagram collapses line breaks anyway, and anything past 2200
+- One paragraph. Instagram collapses line breaks, and anything past 2200
   characters is cut off.
 
-Good: *"Four attempts at the same pigeon. The pigeon won three of them. Swipe
-responsibly."*
+Good: *"Vail has decided Oktoberfest is a hat contest and nobody told the judges.
+Five entrants, no rules, one clear loser. Swipe and pick a side."*
 
-Bad: *"A series of photos of a pigeon on a railing, taken in the afternoon light."*
-That is a caption describing frames, not a ringmaster selling a show.
+Bad: *"A series of photos of people wearing hats at Oktoberfest in Vail."* That
+describes the frames instead of giving them a reason to be together.
 
-If a cluster has no `carousel_caption`, the post falls back to the cover frame's
-own caption and `oneshot enqueue` prints a warning. It will not fail — it will
-just be less fun than it should be.
+If a set has no `carousel_caption` the post falls back to the cover frame's own
+caption and `oneshot enqueue` prints a warning. It will not fail, it will just be
+less fun than it should be.
 
 ## Output — write this exact JSON to `verdict.json`
 
@@ -131,16 +160,19 @@ just be less fun than it should be.
   "caption": "the caption text",
   "reasoning": "one sentence on why the winner beat the runner-up",
   "queue": [
-    {"file": "DSCF0453.JPG", "score": 8.4, "caption": "its own caption",
-     "carousel_caption": "ringmaster paragraph, only on the best frame of a cluster"},
-    {"file": "DSCF0454.JPG", "score": 8.1, "caption": "its own caption",
-     "near_dupe_of": "DSCF0453.JPG"}
+    {"file": "DSCF0453.JPG", "score": 8.4, "caption": "its own caption"},
+    {"file": "DSCF0460.JPG", "score": 8.6, "caption": "its own caption", "set": "hats",
+     "carousel_caption": "ringmaster paragraph, on the set's FIRST frame only"},
+    {"file": "DSCF0471.JPG", "score": 8.3, "caption": "its own caption", "set": "hats"},
+    {"file": "DSCF0488.JPG", "score": 8.5, "caption": "its own caption", "set": "hats"}
   ]
 }
 ```
 
 - `file` is the JPEG filename (matches the original, not the thumb path).
-- `near_dupe_of` (or a `near_dupe_of:<file>` entry in `flags`) groups frames into
-  one carousel post. `carousel_caption` goes on the cluster's best frame only.
+- `set` groups frames into one carousel post, in the order you list them; the
+  first is the cover. `carousel_caption` goes on that first frame only.
+- `near_dupe_of` (or a `near_dupe_of:<file>` entry in `flags`) still means
+  redundant — keep the best, drop the rest. It is not a set.
 - JSON only, no markdown fences, no preamble.
 - **Iterate on this file whenever a pick disagrees with you. That's the whole game.**

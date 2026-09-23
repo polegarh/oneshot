@@ -179,3 +179,53 @@ def test_stage_survives_a_corrupt_file(tmp_path):
     s.path.parent.mkdir(parents=True, exist_ok=True)
     s.path.write_text("{not json")
     assert s.load("A.JPG", ["A.JPG"], now=NOW) is None
+
+
+# --- the one line the whole blocker fix rests on ---------------------------
+# Every other test that touches publish_attempted goes through a fake that sets
+# the flag itself, so it pins the fake's ordering rather than the publisher's.
+# These drive the real InstagramPublisher. Written by the reviewer, who found the
+# gap by mutation-testing the guard instead of reading it.
+
+class _TimeoutOnPublishHTTP:
+    """media_publish times out mid-POST: Meta may have the post, we have no answer."""
+
+    def __init__(self):
+        self.posts = []
+
+    def post(self, url, params=None, **kw):
+        self.posts.append(url)
+        if url.endswith("/media_publish"):
+            raise TimeoutError("read timed out")
+        return FakeResp({"id": "c1"})
+
+    def get(self, url, params=None, **kw):
+        return FakeResp({"status_code": "FINISHED"})
+
+
+def test_publish_attempted_is_set_before_the_request_not_after():
+    pub = _publisher(_TimeoutOnPublishHTTP())
+    with pytest.raises(TimeoutError):
+        pub.publish_carousel([], "c", staged=[{"container_id": "c1", "image_url": "u",
+                                               "host": "h"}])
+    assert pub.publish_attempted, (
+        "the flag must be set BEFORE media_publish is sent: a timeout mid-POST is "
+        "exactly the case where Instagram has the post and we do not have the answer"
+    )
+
+
+def test_publish_attempted_is_false_before_anything_is_sent():
+    """The other half — the flag must not be sticky, or every failure looks live
+    and the drip retires posts that never went out."""
+    pub = _publisher(FakeHTTP(lambda *a: FakeResp({"error": {"message": "nope"}}, status=500)))
+    with pytest.raises(RuntimeError):
+        pub.publish_carousel([b"img"], "c", sleep=NEVER_SLEEP)
+    assert pub.publish_attempted is False
+
+
+def test_a_spent_container_is_never_trusted():
+    """PUBLISHED means the container's media object has already gone out. Accepting
+    it would let a stage be reused after its post was live."""
+    assert "PUBLISHED" not in publish.USABLE_STATUS
+    http = FakeHTTP(lambda m, url, p: FakeResp({"status_code": "PUBLISHED"}))
+    assert _publisher(http).staged_still_usable([{"container_id": "C1"}]) is False

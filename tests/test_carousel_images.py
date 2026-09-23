@@ -212,3 +212,11 @@ def test_a_high_entropy_frame_still_encodes(tmp_path):
     noisy = make_pattern_jpeg(tmp_path / "N.JPG", size=(1600, 1200), seed=7)
     assert ImageService().for_instagram_group([noisy])[0]
     assert ImageService().for_instagram(noisy)
+
+
+def test_the_encoder_block_limit_is_raised(tmp_path):
+    """Pillow's 64KB default overflows with optimize=True on high-entropy frames.
+    The value is the guard, so the value is what gets pinned — deleting the line
+    left the whole suite green."""
+    from PIL import ImageFile
+    assert ImageFile.MAXBLOCK >= 1024 * 1024

@@ -12,6 +12,7 @@ from datetime import datetime
 import pytest
 
 from oneshot import cli
+from oneshot.config import CredentialScope
 from oneshot.models import IGConfig
 from oneshot.services import publish
 from oneshot.services.library import Queue
@@ -376,7 +377,7 @@ def test_the_userhash_reaches_the_publisher_from_the_env_file(tmp_path, monkeypa
     monkeypatch.setattr(publish.TokenStore, "load",
                         lambda self, bootstrap, now=None: publish.Token(bootstrap, datetime.now()))
 
-    pub = cli._publisher(str(env))
+    pub = cli._publisher(CredentialScope.named(str(env)))
     assert pub.catbox_userhash == "UH"
 
 

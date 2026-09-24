@@ -83,11 +83,22 @@ def _ok(r, label: str):
 
 
 class TokenStore:
-    def __init__(self, path: Path = TOKEN_FILE):
+    """The third credential source, and the one that outranked the other two.
+
+    `path=None` is a store with no disk at all: the bootstrap is used as given and
+    nothing is read from or written to ~/.oneshot. Both halves are load-bearing.
+    Reading it meant a scratch run got the LIVE token however its .env was scoped;
+    writing it meant the same run saved its placeholder OVER the real one, because
+    load() persists its bootstrap when the file is absent.
+    """
+
+    def __init__(self, path: Path | None = TOKEN_FILE):
         self.path = path
 
     def load(self, bootstrap: str, now: datetime | None = None) -> Token:
         now = now or datetime.now(timezone.utc)
+        if self.path is None:
+            return Token(bootstrap, now)
         if self.path.exists():
             d = json.loads(self.path.read_text())
             return Token(d["access_token"], datetime.fromisoformat(d["obtained_at"]))
@@ -96,6 +107,8 @@ class TokenStore:
         return tok
 
     def save(self, tok: Token) -> None:
+        if self.path is None:
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps({
             "access_token": tok.access_token,

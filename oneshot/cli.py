@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .config import load_env, photos_dir
+from .config import DEFAULT_ENV, CredentialScope, photos_dir
 from .models import MAX_CAROUSEL_ITEMS, IGConfig, Verdict
 from .services.publish import CONTAINER_TTL_HOURS, PublishAttempted
 from .services import (
@@ -17,8 +17,6 @@ from .services import (
 )
 
 DEFAULT_FOLDER = photos_dir()
-#: Only ever used with DEFAULT_FOLDER — see resolve_env.
-DEFAULT_ENV = ".env"
 QUEUE_SCORE_MIN = 8.0
 # The drip's ceiling has to clear the slowest honest run and still leave the
 # 20-minute retry slot free. A preflighted carousel publishes in seconds; one
@@ -110,7 +108,29 @@ def render_schedule(hour: int) -> str:
     return "\n".join(rows)
 
 
-def resolve_env(args) -> str:
+#: Said in two places — once at the command boundary, where it is cheap, and once
+#: inside publish_attempt, which is the invariant for any caller that skipped the first.
+NOT_ASKED_TO_PUBLISH = (
+    "refusing to publish: this run never asked to. Publishing is opt-in — pass --yes "
+    "(the scheduler's plist does; regenerate it with `oneshot setup-scheduler` if it "
+    "predates that). A test or probe reaching this line is about to post for real."
+)
+
+
+def require_approval(args) -> None:
+    """The same refusal at the boundary instead of eight steps in.
+
+    The gate inside publish_attempt is the invariant and stays. But `approved` is
+    known from argv before anything runs, and checking it only at the publisher
+    meant a refused drip had already run drip_gate, read the queue, stat'd every
+    file, opened the watchdog and decoded every frame in _announce_shape. The same
+    argument that put resolve_scope on line one applies here.
+    """
+    if not args.yes:
+        raise SystemExit(NOT_ASKED_TO_PUBLISH)
+
+
+def resolve_scope(args) -> CredentialScope:
     """Credentials must be named out loud once the photo folder is not the default.
 
     The folder was positional and --env defaulted to the relative ".env", so the two
@@ -119,10 +139,15 @@ def resolve_env(args) -> str:
     unmentioned. That gap is the whole distance between a probe and a live post, and
     it is closed here rather than by a rule asking people to remember --env.
 
+    Naming the file is only a THIRD of the answer, which is why this returns a
+    scope rather than a path: a process env var used to override the file, and the
+    stored token at ~/.oneshot outranked both, so a scratch .env bought a refusal
+    that looked like isolation and was not. CredentialScope.named() closes all three.
+
     This runs before any credential is read, so a refusal never touches the secret.
     """
     if args.env is not None:
-        return args.env
+        return CredentialScope.named(args.env)
     folder = Path(args.folder).expanduser().resolve()
     if folder != Path(DEFAULT_FOLDER).expanduser().resolve():
         raise SystemExit(
@@ -132,15 +157,15 @@ def resolve_env(args) -> str:
             f"name its credentials: pass --env explicitly (use a throwaway .env to work "
             f"against a scratch folder)."
         )
-    return DEFAULT_ENV
+    return CredentialScope.live()
 
 
-def _publisher(env_path: str) -> InstagramPublisher:
-    """Refreshed credentials and a timeout-bounded session."""
+def _publisher(scope: CredentialScope) -> InstagramPublisher:
+    """Refreshed credentials and a timeout-bounded session, from ONE scope."""
     http = build_session()
-    env = load_env(env_path)
+    env = scope.values()
     cfg = IGConfig.from_env(env)
-    store = TokenStore()
+    store = TokenStore(scope.token_path)
     tok = store.refresh_if_stale(store.load(cfg.access_token), http)
     return InstagramPublisher(IGConfig(cfg.user_id, tok.access_token), http,
                               imgbb_key=env.get("IMGBB_API_KEY"),
@@ -148,7 +173,7 @@ def _publisher(env_path: str) -> InstagramPublisher:
 
 
 @contextmanager
-def publish_attempt(env_path: str, *, approved: bool):
+def publish_attempt(scope: CredentialScope, *, approved: bool):
     """Owns one publishing attempt, and decides at the boundary whether the post
     may be live.
 
@@ -167,12 +192,8 @@ def publish_attempt(env_path: str, *, approved: bool):
     #
     # Checked BEFORE _publisher, so a refused attempt never reads the token.
     if not approved:
-        raise SystemExit(
-            "refusing to build a publisher: this run never asked to publish. "
-            "Publishing is opt-in — pass --yes (the scheduler does). A test or probe "
-            "that reaches this line is about to post to the real account."
-        )
-    pub = _publisher(env_path)
+        raise SystemExit(NOT_ASKED_TO_PUBLISH)
+    pub = _publisher(scope)
     pub.publish_attempted = False    # the one place the latch is reset
     pub.arm()                        # and the one place publishing is permitted
     try:
@@ -200,16 +221,16 @@ def publish_attempt(env_path: str, *, approved: bool):
             pass    # including the watchdog: see release()
 
 
-def _publish(images: ImageService, winner_path: Path, caption: str, env_path: str,
+def _publish(images: ImageService, winner_path: Path, caption: str, scope: CredentialScope,
              *, approved: bool) -> dict:
-    with publish_attempt(env_path, approved=approved) as pub:
+    with publish_attempt(scope, approved=approved) as pub:
         image = images.for_instagram(winner_path)
         print(f"Staged {winner_path.name} ({len(image) // 1024} KB). Publishing…")
         return pub.publish(image, caption)
 
 
 def record_uncertain(folder: Path, exc: Exception, *, day, winner, files,
-                     caption, source, approved: bool, env_path: str | None = None) -> None:
+                     caption, source, approved: bool, scope: CredentialScope) -> None:
     """Retire a post whose outcome we cannot determine.
 
     Instagram may have it and there is no way to ask. Logging it as published is
@@ -239,7 +260,7 @@ def record_uncertain(folder: Path, exc: Exception, *, day, winner, files,
     # deletes whatever is actually there; publish_attempted stays False, so
     # nothing here can change how the post was classified.
     try:
-        with publish_attempt(env_path or DEFAULT_ENV, approved=approved) as cleanup:
+        with publish_attempt(scope, approved=approved) as cleanup:
             ContainerStage(folder).clear(winner, cleanup)
     except Exception as clear_exc:
         print(f"  (could not clear the preflight stage: {clear_exc})", flush=True)
@@ -262,7 +283,7 @@ def _announce_shape(images: ImageService, queue: Queue, entry) -> None:
 
 
 def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,
-                   env_path: str, *, approved: bool) -> dict:
+                   scope: CredentialScope, *, approved: bool) -> dict:
     """Publish one queued post, single or carousel.
 
     A carousel prefers containers built by an earlier `preflight` run. Meta
@@ -273,11 +294,11 @@ def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,
     must cost a slower post, never a broken one."""
     paths = [queue.dir / f for f in entry.files]
     if not entry.is_carousel:
-        return _publish(images, paths[0], entry.post_caption, env_path, approved=approved)
+        return _publish(images, paths[0], entry.post_caption, scope, approved=approved)
 
     _announce_shape(images, queue, entry)
     stage = ContainerStage(folder)
-    with publish_attempt(env_path, approved=approved) as pub:
+    with publish_attempt(scope, approved=approved) as pub:
         staged = stage.load(entry.file, entry.files, pub)
         if staged and not pub.staged_still_usable(staged):
             print("Preflight containers are no longer usable — rebuilding.")
@@ -354,7 +375,7 @@ def cmd_post(args) -> int:
     # First, before any other work: argument validation belongs at the boundary.
     # Enforced late it is still safe but no longer predictable — the command fails
     # for an unrelated reason first, and which reason depends on the folder's state.
-    env_path = resolve_env(args)
+    scope = resolve_scope(args)
     folder = Path(args.folder).expanduser()
     verdict_path = Path(args.verdict).expanduser() if args.verdict else folder / "verdict.json"
     if not verdict_path.exists():
@@ -386,9 +407,9 @@ def cmd_post(args) -> int:
         return 0
 
     try:
-        record = _publish(ImageService(), winner_path, v.caption, env_path, approved=approved)
+        record = _publish(ImageService(), winner_path, v.caption, scope, approved=approved)
     except PublishAttempted as exc:
-        record_uncertain(folder, exc, env_path=env_path, day=day, winner=v.winner, files=[v.winner],
+        record_uncertain(folder, exc, scope=scope, day=day, winner=v.winner, files=[v.winner],
                          caption=v.caption, source="manual", approved=approved)
         return 1
     record.update({
@@ -448,8 +469,21 @@ def cmd_enqueue(args) -> int:
 
 
 def cmd_post_next(args) -> int:
+    """SystemExit is not an Exception, so the `except Exception` below never saw
+    one: a drip refused by its own guards printed to .drip.log and told nobody.
+    Silence used to mean the post went out; with an approval gate it also means the
+    installed plist predates it — the same blind spot we were asked to close."""
+    try:
+        return _post_next(args)
+    except SystemExit as exc:
+        notify("oneshot drip refused to run", str(exc))
+        raise
+
+
+def _post_next(args) -> int:
+    scope = resolve_scope(args)
+    require_approval(args)
     folder = Path(args.folder).expanduser()
-    env_path = resolve_env(args)
 
     ok, reason = drip_gate(folder, datetime.now().astimezone(), force=args.force)
     if not ok:
@@ -468,10 +502,10 @@ def cmd_post_next(args) -> int:
 
     try:
         with watchdog(DRIP_TIMEOUT_SECONDS):
-            record = _publish_entry(ImageService(), queue, entry, folder, env_path,
+            record = _publish_entry(ImageService(), queue, entry, folder, scope,
                                     approved=bool(args.yes))
     except PublishAttempted as exc:
-        record_uncertain(folder, exc, env_path=env_path, day=entry.capture_date, winner=entry.file,
+        record_uncertain(folder, exc, scope=scope, day=entry.capture_date, winner=entry.file,
                          files=entry.files, caption=entry.post_caption, source="drip",
                          approved=bool(args.yes))
         queue.mark_posted(entry)
@@ -504,7 +538,8 @@ def cmd_preflight(args) -> int:
     creation and the polling all happen here, hours early, so the drip itself is
     one parent container and one publish call. Safe to run repeatedly — a stage
     that is still fresh is left alone."""
-    env_path = resolve_env(args)
+    scope = resolve_scope(args)
+    require_approval(args)
     folder = Path(args.folder).expanduser()
     queue = Queue(folder)
     entry = queue.next_unposted(PostedLog(folder).winners())
@@ -528,7 +563,7 @@ def cmd_preflight(args) -> int:
         # was an assertion: a no-op adopter claims the handles are spent, and
         # "save() will displace it anyway" claims a later line always runs.
         with watchdog(PREFLIGHT_TIMEOUT_SECONDS), \
-                publish_attempt(env_path, approved=bool(args.yes)) as pub:
+                publish_attempt(scope, approved=bool(args.yes)) as pub:
             if stage.load(entry.file, entry.files, pub) and not args.force:
                 print(f"{entry.file}: containers already prepared and still fresh.")
                 return 0

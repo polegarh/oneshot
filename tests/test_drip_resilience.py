@@ -123,7 +123,11 @@ def _queued_folder(tmp_path):
 
     make_jpeg(tmp_path / "A.JPG", capture=datetime(2026, 8, 24, 9, 0))
     Queue(tmp_path).enqueue([{"file": "A.JPG", "score": 9.0, "caption": "cap"}])
-    return SimpleNamespace(folder=str(tmp_path), env=".env", force=False)
+    # A scratch folder now names its own credentials and asks to publish. Neither
+    # is read here because _publish is faked; the point is that the constraint is
+    # satisfied the way a probe should satisfy it.
+    return SimpleNamespace(folder=str(tmp_path), env=str(tmp_path / ".env"),
+                           force=False, yes=True)
 
 
 def test_post_next_reports_failure_instead_of_claiming_success(tmp_path, monkeypatch, capsys):

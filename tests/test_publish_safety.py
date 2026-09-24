@@ -16,7 +16,11 @@ from pathlib import Path
 
 import pytest
 
+from datetime import datetime, timezone
+
 from oneshot import cli
+from oneshot.config import DEFAULT_ENV, TOKEN_FILE, CredentialScope
+from oneshot.services.publish import Token, TokenStore
 
 
 @pytest.fixture(autouse=True)
@@ -69,22 +73,26 @@ def test_a_module_reload_cannot_restore_a_publishing_path(tmp_path, monkeypatch,
 
     assert cli._publisher.__module__ == "oneshot.cli", "reload really did restore the real one"
     # AND IT TOOK THIS TEST'S OWN GUARD WITH IT. `no_real_publisher` patched
-    # cli.build_session; the reload restored that too, which is the point being
-    # made — a reload undoes every patch on the module, including the safety net
-    # of whoever is testing the safety net. What keeps this test off the live
-    # account is not a patch at all: --env names a file that does not exist, and
-    # argv is not something a reload can put back.
-    assert cli.build_session.__module__ != "tests.test_publish_safety"
-    assert not (tmp_path / ".env").exists(), "the only reload-proof guard here"
+    # cli.build_session; the reload restored that too. A reload undoes every patch
+    # on the module — including the safety net of whoever is testing the safety net.
+    #
+    # An earlier version of this comment claimed the reload-proof guard was that
+    # --env names a file that does not exist. THAT WAS FALSE, and false in the
+    # direction that matters: an absent env file is no guard at all, because the
+    # stored token at ~/.oneshot outranked the file, so a publisher built here
+    # would have carried the LIVE token however the file was named. What actually
+    # keeps this test off the account is that argv carries no --yes, so nothing is
+    # built — and, since CredentialScope, that a named scope reads no stored token
+    # even when one is.
 
     with pytest.raises(SystemExit) as exc:
         cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env")])
-    assert "never asked to publish" in str(exc.value)
+    assert "never asked to" in str(exc.value)
 
 
 def test_publishing_without_approval_is_refused(tmp_path, no_real_publisher):
     _queued(tmp_path)
-    with pytest.raises(SystemExit, match="never asked to publish"):
+    with pytest.raises(SystemExit, match="never asked to"):
         cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env")])
 
 
@@ -144,9 +152,81 @@ def test_naming_the_credentials_explicitly_is_still_allowed(tmp_path, monkeypatc
     assert ig.publishes == 1
 
 
-def test_the_default_folder_keeps_the_default_env(tmp_path, monkeypatch):
-    """The scheduler passes neither flag. Its pairing is the one safe pairing, and
-    the constraint must not cost it."""
+def test_the_default_folder_keeps_the_live_scope(tmp_path, monkeypatch):
+    """The scheduler passes no --env. Its pairing is the one safe pairing and the
+    constraint must not cost it."""
     monkeypatch.setattr(cli, "DEFAULT_FOLDER", tmp_path)
     args = type("A", (), {"folder": str(tmp_path), "env": None})()
-    assert cli.resolve_env(args) == cli.DEFAULT_ENV
+    scope = cli.resolve_scope(args)
+    assert (scope.env_path, scope.allow_process_env) == (DEFAULT_ENV, True)
+    assert scope.token_path == TOKEN_FILE
+
+
+# -- the round-1 blocker: --env scoped ONE of three sources --------------------
+
+def test_a_named_scope_ignores_the_process_environment(tmp_path, monkeypatch):
+    """config.py let a process env var override the file, so exporting
+    IG_ACCESS_TOKEN once made every later --env cosmetic."""
+    env = tmp_path / "scratch.env"
+    env.write_text("IG_USER_ID=1\nIG_ACCESS_TOKEN=scratch-placeholder\n")
+    monkeypatch.setenv("IG_ACCESS_TOKEN", "LIVE-FROM-THE-PROCESS")
+    assert CredentialScope.named(str(env)).values()["IG_ACCESS_TOKEN"] == "scratch-placeholder"
+    assert CredentialScope.live().allow_process_env is True
+
+
+def test_a_named_scope_never_reads_the_stored_token(tmp_path):
+    """THE BLOCKER. TokenStore.load ignored its bootstrap whenever
+    ~/.oneshot/ig_token.json existed — and that file exists on this machine — so a
+    scratch .env satisfied the new rule while the LIVE token went on the wire."""
+    scope = CredentialScope.named(str(tmp_path / "scratch.env"))
+    assert scope.token_path is None
+    assert TokenStore(scope.token_path).load("scratch-placeholder").access_token \
+        == "scratch-placeholder"
+
+
+def test_a_named_scope_never_writes_the_stored_token(tmp_path):
+    """The leak runs both ways: load() persists its bootstrap when the file is
+    absent, so an unscoped scratch run wrote its placeholder over the real token."""
+    store = TokenStore(None)
+    store.load("scratch-placeholder")
+    store.save(Token("scratch-placeholder", datetime.now(timezone.utc)))
+    assert not (tmp_path / "ig_token.json").exists()
+
+
+def test_the_live_scope_still_uses_the_stored_token(tmp_path):
+    """No false positive: the scheduler's scope keeps the refresh behaviour the
+    account depends on."""
+    path = tmp_path / "ig_token.json"
+    path.write_text('{"access_token": "STORED", "obtained_at": "2026-09-15T00:00:00+00:00"}')
+    assert TokenStore(path).load("bootstrap").access_token == "STORED"
+
+
+# -- round 2: the refusal has to be heard, and heard early ---------------------
+
+def test_a_refused_drip_notifies_a_human(tmp_path, monkeypatch, no_real_publisher):
+    """SystemExit is not an Exception, so `except Exception` never saw one and a
+    drip refused by its own guards told nobody. That matters more now: a plist
+    installed before the approval gate refuses every night, and silence used to
+    mean the post went out."""
+    _queued(tmp_path)
+    notes: list[tuple[str, str]] = []
+    monkeypatch.setattr(cli, "notify", lambda title, msg: notes.append((title, msg)))
+
+    with pytest.raises(SystemExit):
+        cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env")])
+
+    assert len(notes) == 1, "a refused drip must not be silent"
+    assert "--yes" in notes[0][1], "the notification has to say what to do about it"
+
+
+def test_the_refusal_comes_before_any_work(tmp_path, monkeypatch, no_real_publisher):
+    """`approved` is known from argv at line one. Checked only at the publisher it
+    was still safe, but a refused run had already read the queue, stat'd every
+    file, opened the watchdog and decoded every frame in _announce_shape."""
+    def must_not_run(*a, **k):
+        raise AssertionError("the run reached the queue before refusing")
+    monkeypatch.setattr(cli, "drip_gate", must_not_run)
+    monkeypatch.setattr(cli, "notify", lambda *a: None)
+
+    with pytest.raises(SystemExit, match="never asked to"):
+        cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env")])

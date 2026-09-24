@@ -130,21 +130,21 @@ def carousel(tmp_path, monkeypatch):
 
 
 def test_preflight_builds_and_records_the_containers(tmp_path, carousel):
-    assert cli.main(["preflight", str(tmp_path)]) == 0
+    assert cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"]) == 0
     staged = ContainerStage(tmp_path).load("A.JPG", ["A.JPG", "B.JPG"], FakeIG())
     assert [i["file"] for i in staged] == ["A.JPG", "B.JPG"]
     assert carousel.prepared == 1
 
 
 def test_preflight_is_a_no_op_when_a_fresh_stage_exists(tmp_path, carousel):
-    cli.main(["preflight", str(tmp_path)])
-    cli.main(["preflight", str(tmp_path)])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
     assert carousel.prepared == 1
 
 
 def test_preflight_force_rebuilds(tmp_path, carousel):
-    cli.main(["preflight", str(tmp_path)])
-    cli.main(["preflight", str(tmp_path), "--force"])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
+    cli.main(["preflight", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"])
     assert carousel.prepared == 2
 
 
@@ -153,57 +153,57 @@ def test_preflight_skips_a_single_post(tmp_path, monkeypatch, capsys):
     Queue(tmp_path).enqueue([{"file": "SOLO.JPG", "score": 9, "caption": "solo"}])
     ig = FakeIG()
     monkeypatch.setattr(cli, "_publisher", lambda env: ig)
-    assert cli.main(["preflight", str(tmp_path)]) == 0
+    assert cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"]) == 0
     assert "no preflight needed" in capsys.readouterr().out
     assert ig.prepared == 0
 
 
 def test_post_next_publishes_the_preflighted_containers(tmp_path, carousel):
-    cli.main(["preflight", str(tmp_path)])
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 0
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 0
     assert carousel.prepared == 1                      # nothing rebuilt at post time
     assert [i["container_id"] for i in carousel.published_with_staged] == ["C0", "C1"]
     assert carousel.caption == "step right up"
 
 
 def test_post_next_rebuilds_when_meta_says_the_containers_are_gone(tmp_path, carousel):
-    cli.main(["preflight", str(tmp_path)])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
     carousel.usable = False
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 0
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 0
     assert carousel.published_with_staged is None      # built fresh instead
 
 
 def test_post_next_ignores_a_stage_that_aged_out(tmp_path, carousel):
-    cli.main(["preflight", str(tmp_path)])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
     stale = datetime.now(timezone.utc) - timedelta(hours=pubmod.STAGE_SAFE_TTL_HOURS + 1)
     stage = ContainerStage(tmp_path)
     items = stage.load("A.JPG", ["A.JPG", "B.JPG"], FakeIG())
     stage.save("A.JPG", ["A.JPG", "B.JPG"], items, FakeIG(), now=stale)
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 0
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 0
     assert carousel.published_with_staged is None
 
 
 def test_post_next_retries_from_scratch_when_a_staged_publish_fails(tmp_path, carousel):
     """Only safe because the failure is provably before media_publish."""
-    cli.main(["preflight", str(tmp_path)])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
     carousel.fail_staged = True
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 0
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 0
     assert carousel.staged_per_call[-1] is None        # the retry passed no stage
     assert carousel.publishes == 1                     # and it posted exactly once
 
 
 def test_a_normal_post_publishes_exactly_once(tmp_path, carousel):
-    cli.main(["preflight", str(tmp_path)])
-    cli.main(["post-next", str(tmp_path), "--force"])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
+    cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"])
     assert carousel.publishes == 1
 
 
 def test_a_failure_after_the_post_is_live_never_retries(tmp_path, carousel):
     """The blocker. A staged publish that fails AFTER Instagram accepted the post
     must not be retried — the retry is what puts the same carousel up twice."""
-    cli.main(["preflight", str(tmp_path)])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
     carousel.fail_after_publish = True
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 1     # reported as failed
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 1     # reported as failed
     assert carousel.publishes == 1                                    # NOT twice
 
 
@@ -211,17 +211,17 @@ def test_a_post_that_may_be_live_is_not_published_again_by_the_next_run(tmp_path
     """Not retrying inside the run only moved the duplicate. With nothing logged
     and the entry still queued, the retry slot twenty minutes later published the
     same post again."""
-    cli.main(["preflight", str(tmp_path)])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
     carousel.fail_after_publish = True
-    cli.main(["post-next", str(tmp_path), "--force"])
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 0     # nothing left to do
+    cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"])
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 0     # nothing left to do
     assert carousel.publishes == 1
 
 
 def test_an_uncertain_post_is_recorded_so_the_owner_can_check(tmp_path, carousel):
-    cli.main(["preflight", str(tmp_path)])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
     carousel.fail_after_publish = True
-    cli.main(["post-next", str(tmp_path), "--force"])
+    cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"])
 
     rec = PostedLog(tmp_path).load()[-1]
     assert rec["media_id"] is None
@@ -234,11 +234,11 @@ def test_an_uncertain_post_is_recorded_so_the_owner_can_check(tmp_path, carousel
 def test_a_failure_before_publishing_leaves_the_post_queued_to_try_again(tmp_path, carousel):
     """The other half. A genuine pre-publish failure — every image host down, say
     — must NOT retire the entry; tomorrow should try it again."""
-    cli.main(["preflight", str(tmp_path)])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
     carousel.fail_always = True
     carousel.fail_with = RuntimeError("all image hosts failed")
 
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 1
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 1
     assert carousel.publishes == 0
     assert [e.file for e in Queue(tmp_path).load()] == ["A.JPG"]      # still there for tomorrow
     assert PostedLog(tmp_path).load() == []
@@ -248,10 +248,10 @@ def test_a_watchdog_timeout_during_publishing_retires_the_post(tmp_path, carouse
     """A timeout mid-publish is the case where Instagram has the post and we do
     not have the answer, so it must be treated as maybe-live, not as a failure to
     try again."""
-    cli.main(["preflight", str(tmp_path)])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
     carousel.fail_after_publish = True
     carousel.fail_with = TimeoutError("post-next exceeded its budget")
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 1
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 1
     assert carousel.publishes == 1
     assert Queue(tmp_path).load() == []
 
@@ -259,17 +259,17 @@ def test_a_watchdog_timeout_during_publishing_retires_the_post(tmp_path, carouse
 def test_a_watchdog_timeout_never_retries(tmp_path, carousel):
     """TimeoutError is an OSError is an Exception, so a bare except caught the
     watchdog itself and rebuilt with the budget already spent."""
-    cli.main(["preflight", str(tmp_path)])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
     carousel.fail_staged = True
     carousel.fail_with = TimeoutError("post-next exceeded its budget")
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 1
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 1
     assert len(carousel.staged_per_call) == 1          # no second attempt at all
 
 
 def test_the_real_watchdog_does_not_trigger_a_rebuild(tmp_path, carousel, monkeypatch):
     """End to end through the actual SIGALRM watchdog, not a stand-in."""
     monkeypatch.setattr(cli, "DRIP_TIMEOUT_SECONDS", 1)
-    cli.main(["preflight", str(tmp_path)])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
 
     real = carousel.publish_carousel
     calls = []
@@ -281,20 +281,20 @@ def test_the_real_watchdog_does_not_trigger_a_rebuild(tmp_path, carousel, monkey
 
     monkeypatch.setattr(carousel, "publish_carousel", slow)
     started = time.monotonic()
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 1
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 1
     assert time.monotonic() - started < 2.5            # the watchdog bounded the run
     assert len(calls) == 1                             # one attempt, no rebuild
     assert carousel.publishes == 0
 
 
 def test_a_published_carousel_clears_its_stage(tmp_path, carousel):
-    cli.main(["preflight", str(tmp_path)])
-    cli.main(["post-next", str(tmp_path), "--force"])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
+    cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"])
     assert ContainerStage(tmp_path).load("A.JPG", ["A.JPG", "B.JPG"], FakeIG()) is None
 
 
 def test_a_published_carousel_logs_every_frame_and_empties_the_queue(tmp_path, carousel):
-    cli.main(["post-next", str(tmp_path), "--force"])
+    cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"])
     assert PostedLog(tmp_path).winners() == {"A.JPG", "B.JPG"}
     assert Queue(tmp_path).load() == []
     assert (tmp_path / "posted" / "B.JPG").exists()
@@ -305,7 +305,7 @@ def test_post_next_still_posts_a_single_the_old_way(tmp_path, monkeypatch):
     Queue(tmp_path).enqueue([{"file": "SOLO.JPG", "score": 9, "caption": "quiet street"}])
     ig = FakeIG()
     monkeypatch.setattr(cli, "_publisher", lambda env: ig)
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 0
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 0
     assert ig.caption == "quiet street"
     assert ig.published_with_staged is None
 
@@ -330,7 +330,7 @@ def test_drip_budget_clears_a_rebuild_but_stays_inside_the_retry_slot():
 
 def test_the_log_reports_the_shared_canvas(tmp_path, carousel, capsys):
     """The shape of the post has to be visible at runtime without re-rendering it."""
-    cli.main(["post-next", str(tmp_path), "--force"])
+    cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"])
     out = capsys.readouterr().out
     assert "Carousel canvas" in out and "2 frames" in out and "none is cropped" in out
 
@@ -392,7 +392,7 @@ def test_manual_post_says_the_outcome_was_unknown_not_media_none(tmp_path):
     (tmp_path / "verdict.json").write_text(
         json.dumps({"winner": "A.JPG", "caption": "c", "queue": []}))
     with pytest.raises(SystemExit) as exc:
-        cli.main(["post", str(tmp_path)])
+        cli.main(["post", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
     assert "outcome unknown" in str(exc.value)
     assert "media None" not in str(exc.value)
 
@@ -417,7 +417,7 @@ def test_manual_post_records_an_uncertain_outcome_instead_of_raising(tmp_path, m
     ig.fail_staged = False
     monkeypatch.setattr(cli, "_publisher", lambda env: ig)
 
-    assert cli.main(["post", str(tmp_path), "--yes"]) == 1
+    assert cli.main(["post", str(tmp_path), "--yes", "--env", str(tmp_path / ".env")]) == 1
     assert ig.publishes == 1
     rec = PostedLog(tmp_path).load()[-1]
     assert rec["media_id"] is None and rec["source"] == "manual"
@@ -430,9 +430,9 @@ def test_manual_post_does_not_publish_again_on_a_second_run(tmp_path, monkeypatc
     ig.fail_staged = False
     monkeypatch.setattr(cli, "_publisher", lambda env: ig)
 
-    cli.main(["post", str(tmp_path), "--yes"])
+    cli.main(["post", str(tmp_path), "--yes", "--env", str(tmp_path / ".env")])
     with pytest.raises(SystemExit) as exc:      # the already-posted guard catches it
-        cli.main(["post", str(tmp_path), "--yes"])
+        cli.main(["post", str(tmp_path), "--yes", "--env", str(tmp_path / ".env")])
     assert "outcome unknown" in str(exc.value)
     assert ig.publishes == 1
 
@@ -442,13 +442,13 @@ def test_a_failure_after_publishing_that_is_not_the_publish_call_is_still_maybe_
     """The N2 shape. Clearing the stage is not publishing, runs after the post is
     live, and used to be outside the block — so its failure read as an ordinary
     error and left the entry queued with nothing logged."""
-    cli.main(["preflight", str(tmp_path)])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
 
     def boom(self, cover):
         raise OSError("disk full")
 
     monkeypatch.setattr(ContainerStage, "clear", boom)
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 1
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 1
     assert carousel.publishes == 1
 
     rec = PostedLog(tmp_path).load()[-1]
@@ -460,11 +460,11 @@ def test_the_uncertain_record_is_written_even_if_the_stage_cannot_be_cleared(
         tmp_path, carousel, monkeypatch):
     """The log entry is what prevents the repeat; clearing the stage is only
     housekeeping and must not be able to pre-empt it."""
-    cli.main(["preflight", str(tmp_path)])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
     carousel.fail_after_publish = True
     monkeypatch.setattr(ContainerStage, "clear",
                         lambda self, cover: (_ for _ in ()).throw(OSError("disk full")))
-    cli.main(["post-next", str(tmp_path), "--force"])
+    cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"])
     assert len(PostedLog(tmp_path).load()) == 1
 
 
@@ -481,7 +481,8 @@ def test_no_command_that_can_publish_leaves_the_post_repeatable(tmp_path, monkey
     ig.fail_staged = False
     monkeypatch.setattr(cli, "_publisher", lambda env: ig)
 
-    argv = [command, str(tmp_path)] + (["--yes"] if command == "post" else ["--force"])
+    argv = ([command, str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"]
+            + ([] if command == "post" else ["--force"]))
     assert cli.main(argv) == 1
     assert ig.publishes == 1
     assert PostedLog(tmp_path).load(), f"{command} left nothing in the posted log"

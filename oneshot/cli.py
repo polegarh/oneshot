@@ -17,6 +17,8 @@ from .services import (
 )
 
 DEFAULT_FOLDER = photos_dir()
+#: Only ever used with DEFAULT_FOLDER — see resolve_env.
+DEFAULT_ENV = ".env"
 QUEUE_SCORE_MIN = 8.0
 # The drip's ceiling has to clear the slowest honest run and still leave the
 # 20-minute retry slot free. A preflighted carousel publishes in seconds; one
@@ -108,6 +110,31 @@ def render_schedule(hour: int) -> str:
     return "\n".join(rows)
 
 
+def resolve_env(args) -> str:
+    """Credentials must be named out loud once the photo folder is not the default.
+
+    The folder was positional and --env defaulted to the relative ".env", so the two
+    were parameterised independently: pointing the folder at a scratch directory
+    sandboxed the queue and the posted log while the REAL token came along
+    unmentioned. That gap is the whole distance between a probe and a live post, and
+    it is closed here rather than by a rule asking people to remember --env.
+
+    This runs before any credential is read, so a refusal never touches the secret.
+    """
+    if args.env is not None:
+        return args.env
+    folder = Path(args.folder).expanduser().resolve()
+    if folder != Path(DEFAULT_FOLDER).expanduser().resolve():
+        raise SystemExit(
+            f"refusing to guess credentials: --env is unset, so it would resolve to "
+            f'"{DEFAULT_ENV}" relative to the current directory, while the photo folder '
+            f"is {folder}, not the default {DEFAULT_FOLDER}. A non-default folder must "
+            f"name its credentials: pass --env explicitly (use a throwaway .env to work "
+            f"against a scratch folder)."
+        )
+    return DEFAULT_ENV
+
+
 def _publisher(env_path: str) -> InstagramPublisher:
     """Refreshed credentials and a timeout-bounded session."""
     http = build_session()
@@ -121,7 +148,7 @@ def _publisher(env_path: str) -> InstagramPublisher:
 
 
 @contextmanager
-def publish_attempt(env_path: str):
+def publish_attempt(env_path: str, *, approved: bool):
     """Owns one publishing attempt, and decides at the boundary whether the post
     may be live.
 
@@ -132,6 +159,19 @@ def publish_attempt(env_path: str):
     raised it and whether or not it was publishing at the time — a stage write, a
     log line, the watchdog. Deciding here, from the flag, is what stops a fourth
     path existing: code added inside the block is covered without knowing it."""
+    # THE APPROVAL GATE. Consent is a parameter, not module state, and that is the
+    # whole point: the incident began when a probe set cli._publisher to a fake and
+    # a later importlib.reload(cli) restored the real one. A reload restores code.
+    # It cannot restore an argument that was never passed, so a caller that did not
+    # ask to publish still cannot, no matter what the module is reloaded back into.
+    #
+    # Checked BEFORE _publisher, so a refused attempt never reads the token.
+    if not approved:
+        raise SystemExit(
+            "refusing to build a publisher: this run never asked to publish. "
+            "Publishing is opt-in — pass --yes (the scheduler does). A test or probe "
+            "that reaches this line is about to post to the real account."
+        )
     pub = _publisher(env_path)
     pub.publish_attempted = False    # the one place the latch is reset
     pub.arm()                        # and the one place publishing is permitted
@@ -160,15 +200,16 @@ def publish_attempt(env_path: str):
             pass    # including the watchdog: see release()
 
 
-def _publish(images: ImageService, winner_path: Path, caption: str, env_path: str) -> dict:
-    with publish_attempt(env_path) as pub:
+def _publish(images: ImageService, winner_path: Path, caption: str, env_path: str,
+             *, approved: bool) -> dict:
+    with publish_attempt(env_path, approved=approved) as pub:
         image = images.for_instagram(winner_path)
         print(f"Staged {winner_path.name} ({len(image) // 1024} KB). Publishing…")
         return pub.publish(image, caption)
 
 
 def record_uncertain(folder: Path, exc: Exception, *, day, winner, files,
-                     caption, source, env_path: str | None = None) -> None:
+                     caption, source, approved: bool, env_path: str | None = None) -> None:
     """Retire a post whose outcome we cannot determine.
 
     Instagram may have it and there is no way to ask. Logging it as published is
@@ -198,7 +239,7 @@ def record_uncertain(folder: Path, exc: Exception, *, day, winner, files,
     # deletes whatever is actually there; publish_attempted stays False, so
     # nothing here can change how the post was classified.
     try:
-        with publish_attempt(env_path or ".env") as cleanup:
+        with publish_attempt(env_path or DEFAULT_ENV, approved=approved) as cleanup:
             ContainerStage(folder).clear(winner, cleanup)
     except Exception as clear_exc:
         print(f"  (could not clear the preflight stage: {clear_exc})", flush=True)
@@ -221,7 +262,7 @@ def _announce_shape(images: ImageService, queue: Queue, entry) -> None:
 
 
 def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,
-                   env_path: str) -> dict:
+                   env_path: str, *, approved: bool) -> dict:
     """Publish one queued post, single or carousel.
 
     A carousel prefers containers built by an earlier `preflight` run. Meta
@@ -232,11 +273,11 @@ def _publish_entry(images: ImageService, queue: Queue, entry, folder: Path,
     must cost a slower post, never a broken one."""
     paths = [queue.dir / f for f in entry.files]
     if not entry.is_carousel:
-        return _publish(images, paths[0], entry.post_caption, env_path)
+        return _publish(images, paths[0], entry.post_caption, env_path, approved=approved)
 
     _announce_shape(images, queue, entry)
     stage = ContainerStage(folder)
-    with publish_attempt(env_path) as pub:
+    with publish_attempt(env_path, approved=approved) as pub:
         staged = stage.load(entry.file, entry.files, pub)
         if staged and not pub.staged_still_usable(staged):
             print("Preflight containers are no longer usable — rebuilding.")
@@ -310,6 +351,10 @@ def _confirm(v: Verdict, winner_path: Path) -> bool:
 
 
 def cmd_post(args) -> int:
+    # First, before any other work: argument validation belongs at the boundary.
+    # Enforced late it is still safe but no longer predictable — the command fails
+    # for an unrelated reason first, and which reason depends on the folder's state.
+    env_path = resolve_env(args)
     folder = Path(args.folder).expanduser()
     verdict_path = Path(args.verdict).expanduser() if args.verdict else folder / "verdict.json"
     if not verdict_path.exists():
@@ -334,15 +379,17 @@ def cmd_post(args) -> int:
             f"Use --force to re-post that day."
         )
 
-    if not args.yes and not _confirm(v, winner_path):
+    # --yes OR a human answering the prompt. Both are approvals; neither is a default.
+    approved = bool(args.yes) or _confirm(v, winner_path)
+    if not approved:
         print("Skipped. No post is better than a bad post.")
         return 0
 
     try:
-        record = _publish(ImageService(), winner_path, v.caption, args.env)
+        record = _publish(ImageService(), winner_path, v.caption, env_path, approved=approved)
     except PublishAttempted as exc:
-        record_uncertain(folder, exc, env_path=args.env, day=day, winner=v.winner, files=[v.winner],
-                         caption=v.caption, source="manual")
+        record_uncertain(folder, exc, env_path=env_path, day=day, winner=v.winner, files=[v.winner],
+                         caption=v.caption, source="manual", approved=approved)
         return 1
     record.update({
         "day": day,
@@ -402,6 +449,7 @@ def cmd_enqueue(args) -> int:
 
 def cmd_post_next(args) -> int:
     folder = Path(args.folder).expanduser()
+    env_path = resolve_env(args)
 
     ok, reason = drip_gate(folder, datetime.now().astimezone(), force=args.force)
     if not ok:
@@ -420,10 +468,12 @@ def cmd_post_next(args) -> int:
 
     try:
         with watchdog(DRIP_TIMEOUT_SECONDS):
-            record = _publish_entry(ImageService(), queue, entry, folder, args.env)
+            record = _publish_entry(ImageService(), queue, entry, folder, env_path,
+                                    approved=bool(args.yes))
     except PublishAttempted as exc:
-        record_uncertain(folder, exc, env_path=args.env, day=entry.capture_date, winner=entry.file,
-                         files=entry.files, caption=entry.post_caption, source="drip")
+        record_uncertain(folder, exc, env_path=env_path, day=entry.capture_date, winner=entry.file,
+                         files=entry.files, caption=entry.post_caption, source="drip",
+                         approved=bool(args.yes))
         queue.mark_posted(entry)
         return 1
     except Exception as exc:
@@ -454,6 +504,7 @@ def cmd_preflight(args) -> int:
     creation and the polling all happen here, hours early, so the drip itself is
     one parent container and one publish call. Safe to run repeatedly — a stage
     that is still fresh is left alone."""
+    env_path = resolve_env(args)
     folder = Path(args.folder).expanduser()
     queue = Queue(folder)
     entry = queue.next_unposted(PostedLog(folder).winners())
@@ -476,7 +527,8 @@ def cmd_preflight(args) -> int:
         # Outside, it had nothing to hand a refused record to, and every candidate
         # was an assertion: a no-op adopter claims the handles are spent, and
         # "save() will displace it anyway" claims a later line always runs.
-        with watchdog(PREFLIGHT_TIMEOUT_SECONDS), publish_attempt(args.env) as pub:
+        with watchdog(PREFLIGHT_TIMEOUT_SECONDS), \
+                publish_attempt(env_path, approved=bool(args.yes)) as pub:
             if stage.load(entry.file, entry.files, pub) and not args.force:
                 print(f"{entry.file}: containers already prepared and still fresh.")
                 return 0
@@ -616,8 +668,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("post", help="publish the approved winner to Instagram")
     folder_arg(p, "folder of JPEGs")
     p.add_argument("--verdict", help="path to verdict.json (default: <folder>/verdict.json)")
-    p.add_argument("--env", default=".env", help="env file with IG creds")
-    p.add_argument("--yes", action="store_true", help="skip the approval prompt")
+    p.add_argument("--env", default=None,
+                   help="env file with IG creds (required unless the folder is the default)")
+    p.add_argument("--yes", action="store_true",
+                   help="approve publishing without the prompt")
     p.add_argument("--force", action="store_true", help="post even if already posted")
     p.set_defaults(func=cmd_post)
 
@@ -629,13 +683,19 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("preflight", help="pre-build the next carousel's containers "
                                         "(run by the scheduler, hours before the post)")
     folder_arg(p, "inbox folder the drip reads")
-    p.add_argument("--env", default=".env", help="env file with IG creds")
+    p.add_argument("--env", default=None,
+                   help="env file with IG creds (required unless the folder is the default)")
+    p.add_argument("--yes", action="store_true",
+                   help="approve publishing (the scheduler passes this; without it nothing posts)")
     p.add_argument("--force", action="store_true", help="rebuild even if a fresh stage exists")
     p.set_defaults(func=cmd_preflight)
 
     p = sub.add_parser("post-next", help="drip: post the oldest unposted queued photo (run by the scheduler)")
     folder_arg(p, "folder of JPEGs")
-    p.add_argument("--env", default=".env", help="env file with IG creds")
+    p.add_argument("--env", default=None,
+                   help="env file with IG creds (required unless the folder is the default)")
+    p.add_argument("--yes", action="store_true",
+                   help="approve publishing (the scheduler passes this; without it nothing posts)")
     p.add_argument("--force", action="store_true", help="bypass the once-per-day guard (manual runs)")
     p.set_defaults(func=cmd_post_next)
     return parser

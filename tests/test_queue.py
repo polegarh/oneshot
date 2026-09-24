@@ -163,7 +163,7 @@ def test_drip_gate_force_bypasses_the_guard(tmp_path):
 
 
 def test_cmd_post_next_skips_when_queue_empty(tmp_path, capsys):
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 0
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 0
     assert "nothing to post" in capsys.readouterr().out.lower()
 
 
@@ -176,5 +176,5 @@ def test_cmd_post_next_selects_next_unposted_across_days(tmp_path):
     Queue(tmp_path).enqueue([{"file": "NEW.JPG", "score": 9, "caption": "new"}])
 
     with pytest.raises(SystemExit) as exc:
-        cli.main(["post-next", str(tmp_path), "--force", "--env", "/nonexistent.env"])
+        cli.main(["post-next", str(tmp_path), "--force", "--env", "/nonexistent.env", "--yes"])
     assert "Instagram config" in str(exc.value)

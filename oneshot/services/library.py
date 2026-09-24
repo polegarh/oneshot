@@ -156,14 +156,25 @@ class Queue:
         return list(groups.values()) + singles
 
     def next_unposted(self, posted_files: set[str]) -> QueueEntry | None:
-        """Oldest-by-capture queued post not yet published. posted_files is a safety
-        net; posting already moves frames out of the queue via mark_posted. A post
-        counts as done if any of its frames has been published, so a half-recorded
-        carousel is never partly reposted."""
+        """Oldest-by-capture queued post not yet published, unless something is
+        pinned. posted_files is a safety net; posting already moves frames out of
+        the queue via mark_posted. A post counts as done if any of its frames has
+        been published, so a half-recorded carousel is never partly reposted.
+
+        A pin is the only way to say "this one next": every frame from one shoot
+        shares a capture_date, so the tie-break is the filename, and a lowercase
+        name sorts behind every uppercase one. Pins go first in pin order and
+        leave the order of everything else exactly as it was.
+
+        The pin lives on the manifest entry, not on the photo. It survives a
+        rewrite because to_dict emits it, but an entry removed and enqueued again
+        comes back unpinned — there is nothing on disk for a fresh enqueue to
+        read it from."""
         pending = [e for e in self.load() if not (set(e.files) & posted_files)]
         if not pending:
             return None
-        return min(pending, key=lambda e: (e.capture_date or "", e.file))
+        return min(pending, key=lambda e: (e.pin is None, e.pin or 0,
+                                           e.capture_date or "", e.file))
 
     def mark_posted(self, posted: "QueueEntry | str") -> None:
         """Drop a posted entry from the manifest and move every frame in it

@@ -92,6 +92,7 @@ class QueueEntry:
     score: float | None = None
     enqueued_at: str | None = None
     near_dupe_of: str | None = None
+    pin: int | None = None
     files: list[str] = field(default_factory=list)
     carousel_caption: str | None = None
 
@@ -123,6 +124,7 @@ class QueueEntry:
             score=d.get("score"),
             enqueued_at=d.get("enqueued_at"),
             near_dupe_of=d.get("near_dupe_of"),
+            pin=d.get("pin"),
             files=list(d.get("files") or []),
             carousel_caption=d.get("carousel_caption"),
         )
@@ -137,6 +139,8 @@ class QueueEntry:
         }
         if self.near_dupe_of:
             d["near_dupe_of"] = self.near_dupe_of
+        if self.pin is not None:                   # absent stays absent: see the round-trip test
+            d["pin"] = self.pin
         if self.is_carousel:                       # single-post manifests stay as they were
             d["files"] = list(self.files)
             if self.carousel_caption:

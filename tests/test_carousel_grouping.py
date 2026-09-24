@@ -253,3 +253,55 @@ def test_nothing_overflows_when_a_set_fits(tmp_path):
     q.enqueue([{"file": "A.JPG", "score": 9, "caption": "a", "set": "s"},
                {"file": "B.JPG", "score": 8.5, "caption": "b", "set": "s"}])
     assert q.overflow == []
+
+
+def test_a_pin_decides_the_order_the_filename_otherwise_would(tmp_path):
+    """Every frame from one shoot shares a capture_date, so the tie-break is the
+    filename and a lowercase name sorts behind every uppercase one. That is the
+    whole reason a pin exists: it is the only way to say "this one next"."""
+    for n in ("DSCF1.JPG", "vail.jpg", "vail2.jpg"):
+        make_jpeg(tmp_path / n, capture=datetime(2026, 9, 20))
+    q = Queue(tmp_path)
+    q.enqueue([{"file": n, "score": 9, "caption": n} for n in
+               ("DSCF1.JPG", "vail.jpg", "vail2.jpg")])
+    assert q.next_unposted(set()).file == "DSCF1.JPG"     # filename order, unpinned
+
+    entries = q.load()
+    by = {e.file: e for e in entries}
+    by["vail.jpg"].pin, by["vail2.jpg"].pin = 1, 2
+    q._write(entries)
+
+    picked, posted = [], set()
+    for _ in range(3):
+        e = q.next_unposted(posted)
+        picked.append(e.file)
+        posted.add(e.file)
+    assert picked == ["vail.jpg", "vail2.jpg", "DSCF1.JPG"], (
+        "pins go first in pin order; everything unpinned keeps the order it had"
+    )
+
+
+def test_a_manifest_with_no_pin_round_trips_byte_identical(tmp_path):
+    """The condition that makes this feature reviewable. A reorder that rewrites
+    every unrelated line produces a diff nobody can check, and this is the claim
+    that would be easiest to break by accident in three weeks — to_dict must emit
+    `pin` only when one is set."""
+    for n in ("A.JPG", "B.JPG"):
+        make_jpeg(tmp_path / n, capture=datetime(2026, 9, 20))
+    q = Queue(tmp_path)
+    q.enqueue([{"file": "A.JPG", "score": 9, "caption": "a"},
+               {"file": "B.JPG", "score": 8.5, "caption": "b"}])
+
+    manifest = tmp_path / "queue" / "queue.json"
+    before = manifest.read_bytes()
+    assert b"pin" not in before
+
+    q._write(q.load())                      # load and write back, changing nothing
+    assert manifest.read_bytes() == before, "an unpinned manifest must not be rewritten"
+
+    entries = q.load()
+    entries[0].pin = 1
+    q._write(entries)
+    after = manifest.read_bytes()
+    assert b'"pin": 1' in after
+    assert q.load()[0].pin == 1             # and it survives the round trip

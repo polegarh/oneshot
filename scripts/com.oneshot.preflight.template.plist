@@ -19,6 +19,10 @@
         <string>-m</string>
         <string>oneshot.cli</string>
         <string>preflight</string>
+        <!-- Publishing is opt-in. Without this the run refuses to build a
+             publisher, which is what keeps an interactive or probe
+             invocation from reaching the real account. -->
+        <string>--yes</string>
     </array>
 
     <key>WorkingDirectory</key>

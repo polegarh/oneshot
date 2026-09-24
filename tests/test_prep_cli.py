@@ -104,7 +104,7 @@ def test_detail_missing_file_errors(tmp_path):
 def test_post_refuses_without_verdict(tmp_path):
     make_jpeg(tmp_path / "DSCF01.JPG")
     with pytest.raises(SystemExit, match="no verdict"):
-        cli.main(["post", str(tmp_path)])
+        cli.main(["post", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
 
 
 def test_post_blocks_when_same_day_already_posted(tmp_path):
@@ -112,7 +112,7 @@ def test_post_blocks_when_same_day_already_posted(tmp_path):
     (tmp_path / "verdict.json").write_text(json.dumps({"winner": "DSCF01.JPG", "caption": "x"}))
     PostedLog(tmp_path).append({"day": "2026-07-25", "winner": "DSCF01.JPG", "media_id": "M1"})
     with pytest.raises(SystemExit, match="already posted the 2026-07-25"):
-        cli.main(["post", str(tmp_path)])
+        cli.main(["post", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
 
 
 def test_post_not_blocked_by_a_different_days_post(tmp_path):

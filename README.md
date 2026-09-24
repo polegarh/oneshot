@@ -80,8 +80,13 @@ per day, no doubles, skips when the queue is empty). Posted photos move to a
 `posted/` folder so nothing is ever posted twice — even if state is lost. On a
 laptop that's asleep at the scheduled hour, it posts on the next wake.
 
-Manual controls if you'd rather not automate: `oneshot post-next` (post one now),
-`oneshot post` (pick + confirm a single folder).
+Manual controls if you'd rather not automate: `oneshot post-next --yes` (post one
+now), `oneshot post` (pick + confirm a single folder).
+
+Publishing is opt-in: `post-next` and `preflight` do nothing without `--yes`, and
+`post` needs either `--yes` or a "y" at the prompt. Any folder other than the
+default must also name its credentials with `--env`, so pointing a command at a
+scratch directory can no longer pick up the real token from a relative `.env`.
 
 ## 5. Instagram auth (one time)
 

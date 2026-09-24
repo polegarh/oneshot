@@ -288,7 +288,7 @@ def test_the_boundary_arms_the_publisher_it_yields(tmp_path, monkeypatch):
     pub = publish.InstagramPublisher(IGConfig(user_id="1", access_token="T"),
                                      RecordingHTTP(lambda url, data: Resp()))
     monkeypatch.setattr(cli, "_publisher", lambda env: pub)
-    with cli.publish_attempt("env") as yielded:
+    with cli.publish_attempt("env", approved=True) as yielded:
         assert yielded._armed is True
 
 
@@ -314,7 +314,7 @@ def test_preflight_holds_the_uploads_until_the_stage_is_on_disk(tmp_path, queued
     """A preflight that dies after building four of five containers has four
     images on a public host and nothing on disk that remembers them. It cleans up
     on the way out; only a saved stage takes the obligation over."""
-    assert cli.main(["preflight", str(tmp_path)]) == 0
+    assert cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"]) == 0
     assert queued.released == [], "a stage was written, so nothing is deleted yet"
     assert queued.uploads == []
 
@@ -324,14 +324,14 @@ def test_a_preflight_that_fails_before_saving_deletes_what_it_uploaded(tmp_path,
     from oneshot.services.publish import ContainerStage
     monkeypatch.setattr(ContainerStage, "save",
                         lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
-    assert cli.main(["preflight", str(tmp_path)]) == 1
+    assert cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"]) == 1
     assert queued.released[:2] == [DeleteHandle("0x0.st", "T", url="u0"),
                                    DeleteHandle("0x0.st", "T", url="u1")]
 
 
 def test_posting_deletes_the_staged_uploads(tmp_path, queued):
-    cli.main(["preflight", str(tmp_path)])
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 0
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 0
     assert queued.released[:2] == [DeleteHandle("0x0.st", "T", url="u0"),
                                    DeleteHandle("0x0.st", "T", url="u1")]
 
@@ -346,16 +346,16 @@ def test_a_post_that_may_be_live_still_deletes_its_uploads(tmp_path, monkeypatch
     ig.uploads = [DeleteHandle("0x0.st", "T", url="u")]
     monkeypatch.setattr(cli, "_publisher", lambda env: ig)
 
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 1
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 1
     assert DeleteHandle("0x0.st", "T", url="u") in ig.released
 
 
 def test_a_discarded_stage_is_adopted_before_it_is_cleared(tmp_path, queued):
     """An expired container is still a live image. Clearing the stage without
     adopting it first would drop the only record that the upload exists."""
-    cli.main(["preflight", str(tmp_path)])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
     queued.usable = False                  # Meta says the containers are gone
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 0
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 0
     # Equality, not a superset. A `>=` here passed before the fake built any
     # containers of its own, so it said nothing about what else was released —
     # a loose assertion that happens to be safe also happens to hide the gap.
@@ -506,7 +506,7 @@ def test_a_stage_that_load_refuses_is_still_deleted_later(tmp_path, queued, why,
     when = datetime.now(timezone.utc) - timedelta(hours=age_hours)
     _stage_with_uploads(tmp_path, files, when=when)
 
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 0
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 0
     orphans = [h for h in (queued.released or []) if h["url"] in ("u0", "u1")]
     assert orphans, f"a stage refused because {why} left its uploads with nothing to delete them"
 
@@ -514,8 +514,8 @@ def test_a_stage_that_load_refuses_is_still_deleted_later(tmp_path, queued, why,
 def test_preflight_force_over_a_live_stage_deletes_what_it_replaces(tmp_path, queued):
     """The fourth path, and the only one where the record is destroyed by a
     write rather than a clear."""
-    cli.main(["preflight", str(tmp_path)])
-    assert cli.main(["preflight", str(tmp_path), "--force"]) == 0
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
+    assert cli.main(["preflight", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 0
     assert queued.released == [DeleteHandle("0x0.st", "T", url="u0"),
                                DeleteHandle("0x0.st", "T", url="u1")], (
         "the containers the rebuild displaced still had images behind them"
@@ -572,7 +572,7 @@ def test_refusing_a_staged_record_is_also_abandoning_it(tmp_path, queued):
     _stage_with_uploads(tmp_path, ("A.JPG", "B.JPG"), when=old)
     queued.fail_after_publish = True
 
-    assert cli.main(["post-next", str(tmp_path), "--force"]) == 1
+    assert cli.main(["post-next", str(tmp_path), "--force", "--env", str(tmp_path / ".env"), "--yes"]) == 1
     released = {h["url"] for h in queued.released}
     assert {"u0", "u1"} <= released, (
         f"the refused record's uploads were orphaned; released {released}"
@@ -583,7 +583,7 @@ def test_a_stage_the_preflight_leaves_fresh_is_not_deleted(tmp_path, queued):
     """The other half of the same rule. A record that load() ACCEPTS is not
     abandoned, and a cleanup that cannot tell the two apart would delete the
     images the next run is about to publish."""
-    cli.main(["preflight", str(tmp_path)])
+    cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"])
     queued.released = []
-    assert cli.main(["preflight", str(tmp_path)]) == 0     # fresh: a no-op
+    assert cli.main(["preflight", str(tmp_path), "--env", str(tmp_path / ".env"), "--yes"]) == 0     # fresh: a no-op
     assert queued.released == [], "a fresh stage must keep its uploads"

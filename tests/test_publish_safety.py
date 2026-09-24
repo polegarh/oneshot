@@ -203,6 +203,39 @@ def test_the_live_scope_still_uses_the_stored_token(tmp_path):
 
 # -- round 2: the refusal has to be heard, and heard early ---------------------
 
+@pytest.mark.parametrize("command,label", [("post-next", "drip"), ("preflight", "preflight")])
+def test_every_scheduler_command_says_so_when_it_refuses(tmp_path, monkeypatch, command,
+                                                         label, no_real_publisher):
+    """Enumerated, because the first version wrapped the drip only.
+
+    preflight is the other scheduler-run command and has its own template, so a
+    plist installed before the approval gate refused SILENTLY — and the drip then
+    rebuilds containers inside its 15-minute budget, which is what preflight exists
+    to prevent. A guard on the command that happened to be looked at is the next
+    incident.
+    """
+    _queued(tmp_path)
+    notes: list[tuple[str, str]] = []
+    monkeypatch.setattr(cli, "notify", lambda title, msg: notes.append((title, msg)))
+
+    with pytest.raises(SystemExit):
+        cli.main([command, str(tmp_path), "--env", str(tmp_path / ".env")])
+
+    assert [t for t, _ in notes] == [f"oneshot {label} refused to run"]
+    assert "--yes" in notes[0][1], "the notification has to say what to do about it"
+
+
+def test_the_token_store_has_no_default_path():
+    """An unsafe default is fixed at the definition, not at each call site.
+
+    `TokenStore()` used to mean ~/.oneshot — the source that outranked the other
+    two — so any new caller got the live token by writing nothing. Same reason
+    `env_path or DEFAULT_ENV` came out: the next call site does not know.
+    """
+    with pytest.raises(TypeError):
+        TokenStore()
+
+
 def test_a_refused_drip_notifies_a_human(tmp_path, monkeypatch, no_real_publisher):
     """SystemExit is not an Exception, so `except Exception` never saw one and a
     drip refused by its own guards told nobody. That matters more now: a plist

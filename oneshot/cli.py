@@ -468,16 +468,30 @@ def cmd_enqueue(args) -> int:
     return 0
 
 
-def cmd_post_next(args) -> int:
-    """SystemExit is not an Exception, so the `except Exception` below never saw
-    one: a drip refused by its own guards printed to .drip.log and told nobody.
-    Silence used to mean the post went out; with an approval gate it also means the
-    installed plist predates it — the same blind spot we were asked to close."""
+def _notifying_refusals(label: str, run, args) -> int:
+    """Run a scheduler-invoked command so that a REFUSAL is heard, not just a crash.
+
+    SystemExit is not an Exception, so the `except Exception` handlers inside these
+    commands never saw one: a command refused by its own guards printed to
+    .drip.log and told nobody. Silence used to mean the post went out; with an
+    approval gate it also means the installed plist predates the gate.
+
+    It is a shared wrapper rather than a copy in each command because the first
+    version guarded the drip only, and preflight — the other scheduler-run command,
+    with its own template — refused silently. A plist installed before the gate
+    would then leave the drip rebuilding containers inside its 15-minute budget,
+    which is the exact thing preflight exists to prevent. The next command added
+    here is covered by construction instead of by remembering.
+    """
     try:
-        return _post_next(args)
+        return run(args)
     except SystemExit as exc:
-        notify("oneshot drip refused to run", str(exc))
+        notify(f"oneshot {label} refused to run", str(exc))
         raise
+
+
+def cmd_post_next(args) -> int:
+    return _notifying_refusals("drip", _post_next, args)
 
 
 def _post_next(args) -> int:
@@ -532,6 +546,10 @@ def _post_next(args) -> int:
 
 
 def cmd_preflight(args) -> int:
+    return _notifying_refusals("preflight", _preflight, args)
+
+
+def _preflight(args) -> int:
     """Build the next carousel's item containers ahead of the drip window.
 
     This is what keeps post time cheap: the render, the host upload, the container

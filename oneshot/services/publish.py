@@ -92,7 +92,11 @@ class TokenStore:
     load() persists its bootstrap when the file is absent.
     """
 
-    def __init__(self, path: Path | None = TOKEN_FILE):
+    def __init__(self, path: Path | None):
+        # NO DEFAULT. `or DEFAULT_ENV` came out of cli.py for this reason: a safe
+        # call site does not fix an unsafe default, because the next call site will
+        # not know there was one. Every caller now says which store it means, and
+        # None is how a run says "no shared store" out loud.
         self.path = path
 
     def load(self, bootstrap: str, now: datetime | None = None) -> Token:

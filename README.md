@@ -1,14 +1,24 @@
 # One Shot At A Time
 
 Post **one photo a day** to an Instagram account, chosen for quality — not clicks —
-and published automatically, so you never open the app. An AI (Claude Code, running
-on your own laptop) ranks each batch of photos against **your** taste, you approve
-the good ones once, and a nightly job drips them out one at a time.
+and published automatically, so you never open the app. An AI (Claude Code, Codex,
+OpenClaw, Grok, or any vision-capable agent running locally) ranks each batch of
+photos against **your** taste, you approve the good ones once, and a nightly job
+drips them out one at a time.
 
-**No Anthropic API key, no cloud.** The judgment lives in [`RUBRIC.md`](RUBRIC.md) —
-your taste and caption voice, which you tune over time. This repo is the
-deterministic plumbing around it: thumbnails, ranking scaffold, a white-matte /
-quality image pipeline, the queue, and the scheduler.
+- **Read the backstory:** [One Shot at a Time (Substack)](https://olegpuchkov.substack.com/p/one-shot-at-a-time) — why I handed the choosing to a machine so I could stop curating a highlight reel and just take pictures.
+- **See it running live:** [`@_life_on_fujifilm_`](https://www.instagram.com/_life_on_fujifilm_/) — 40+ posts picked, captioned, matted, and dripped automatically from a Fujifilm X100VI.
+
+### A few real posts it picked & captioned
+
+| [![Scaffolding car](./docs/examples/scaffolding-car.jpg)](https://www.instagram.com/p/DbuLeoHoPPS/) | [![Park Avenue](./docs/examples/park-ave.jpg)](https://www.instagram.com/p/DcHz9BPiVaZ/) | [![New Jersey skyline](./docs/examples/nj-skyline.jpg)](https://www.instagram.com/p/DdK1MtgmzzO/) |
+|---|---|---|
+| *"$150k and it still has to park under scaffolding like the rest of us."* ([post](https://www.instagram.com/p/DbuLeoHoPPS/)) | *"The one morning a year Park Avenue is open to people who don't live on it."* ([post](https://www.instagram.com/p/DcHz9BPiVaZ/)) | *"New Jersey catches a lot of hate for a place that gets to look at this every single night."* ([post](https://www.instagram.com/p/DdK1MtgmzzO/)) |
+
+**No Anthropic API key, no cloud.** The judgment lives in `RUBRIC.md` (your taste
+and caption voice, which you tune over time). This repo is the deterministic plumbing
+around it: thumbnails, native-resolution sharpness crops, a white-matte image pipeline,
+carousels, the queue, and the scheduler.
 
 > Getting started on **your own** account takes ~10 minutes. Everything account-
 > specific (photos folder, rubric, Instagram creds, schedule) is configurable.
@@ -20,7 +30,7 @@ quality image pipeline, the queue, and the scheduler.
 Needs [`uv`](https://docs.astral.sh/uv/) and Python 3.12.
 
 ```bash
-git clone <this-repo> oneshot && cd oneshot
+git clone https://github.com/polegarh/oneshot.git && cd oneshot
 uv venv --python 3.12
 uv pip install -e ".[dev]"
 uv run pytest -q          # sanity check — all green, no network or creds needed
@@ -28,14 +38,22 @@ uv run pytest -q          # sanity check — all green, no network or creds need
 
 Every command below runs with `uv run …`.
 
-## 2. Start your account
+## 2. Build your taste rubric & start your account
+
+Two easy ways to set up your own `RUBRIC.md` (gitignored so your taste stays local):
+
+- **With an AI agent (Claude Code, Codex, OpenClaw, Grok, Cursor):** open this repo and say:
+  > *"Walk me through QUESTIONNAIRE.md to build my personal RUBRIC.md."*
+- **From the terminal:**
+  ```bash
+  python3 scripts/setup_rubric.py
+  ```
+
+Then initialize your inbox folder (`~/oneshot-photos` by default) and `.env`:
 
 ```bash
 uv run oneshot init
 ```
-
-This creates your inbox folder (`~/oneshot-photos` by default) and seeds two files
-you make your own:
 
 - **`.env`** — your Instagram credentials (see §5).
 - **`RUBRIC.md`** — **your taste and caption voice.** This is the actual product.
@@ -158,3 +176,7 @@ The token auto-refreshes past 30 days and caches in `~/.oneshot/ig_token.json`.
 | Queue bar | `QUEUE_SCORE_MIN` in `oneshot/cli.py` | 8.0 |
 | Your taste + captions | `RUBRIC.md` | (from template) |
 | IG creds | `.env` | — |
+
+## License
+
+MIT ([`LICENSE`](LICENSE))

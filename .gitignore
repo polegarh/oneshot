@@ -12,3 +12,5 @@ verdict.json
 .posted.json
 *.egg-info/
 .gstack/
+.mcp.json
+.claude/

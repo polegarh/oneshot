@@ -3,7 +3,7 @@
 I take photos every day and used to never post any of them because picking one and staring at Instagram felt exhausting. So I built this: I dump my camera roll onto my laptop, an AI running locally picks the best frames using **my own taste rubric**, writes the captions in my voice, and a nightly job posts one photo a day to Instagram so I never have to open the app.
 
 - **Read the full story:** [One Shot at a Time on Substack](https://olegpuchkov.substack.com/p/one-shot-at-a-time)
-- **See it running live:** [`@_life_on_fujifilm_`](https://www.instagram.com/_life_on_fujifilm_/) (40+ posts picked, captioned, matted, and posted automatically from a Fujifilm X100VI)
+- **See it running live:** [`@olegs_photos_`](https://www.instagram.com/_life_on_fujifilm_/) (40+ posts picked, captioned, matted, and posted automatically from a Fujifilm X100VI)
 
 ### A few real posts it picked & captioned
 
